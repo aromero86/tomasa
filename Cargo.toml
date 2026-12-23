@@ -1,0 +1,18 @@
+[package]
+name = "refiner-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "default_fonts", "system_fonts", "wayland", "x11"] }
+alacritty_terminal = "0.26"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
