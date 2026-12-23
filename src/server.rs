@@ -1,4 +1,4 @@
-//! The terminals' own process: it holds every PTY, so the shells (and the
+//! The terminals' own process (`tomasa --server`): it holds every PTY, so the shells (and the
 //! claude, the servers, the tests running in them) live on when the window
 //! closes, and the window finds them again when it opens.
 //!
@@ -107,7 +107,7 @@ pub fn socket_path() -> PathBuf {
     let who = unsafe { libc::getuid() };
     #[cfg(not(unix))]
     let who = 0;
-    dir.join(format!("refiner-desktop-{who}-v{PROTOCOL}.sock"))
+    dir.join(format!("tomasa-{who}-v{PROTOCOL}.sock"))
 }
 
 /// The output kept for the next window: the last `KEEP` bytes, cut after a

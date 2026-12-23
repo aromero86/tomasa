@@ -2112,7 +2112,7 @@ fn new_worktree_dialog(repo: PathBuf) -> Dialog {
 /// What every pane of a worktree finds in its environment.
 fn pane_env(repo: &Path, worktree: &Path, setup: &RepoSetup) -> HashMap<String, String> {
     let mut env = HashMap::new();
-    env.insert("TERM_PROGRAM".into(), "refiner-desktop".into());
+    env.insert("TERM_PROGRAM".into(), "tomasa".into());
     env.insert("REFINER_ROOT_PATH".into(), repo.to_string_lossy().into_owned());
     env.insert("REFINER_WORKTREE_PATH".into(), worktree.to_string_lossy().into_owned());
     let name = worktree.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

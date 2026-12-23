@@ -1,4 +1,4 @@
-# refiner-desktop
+# tomasa
 
 Un gestor de worktrees de git en el que cada worktree es un escritorio de
 terminales al estilo de niri: columnas en una tira que se desplaza de lado.
@@ -6,8 +6,8 @@ Abrir un panel no encoge los demás; cada columna tiene su ancho, y la vista se
 desplaza para que el panel con el foco se vea entero. En cada panel corre lo que quieras:
 `refiner`, `claude`, `opencode`, `lazygit`, `nvim`, el servidor de desarrollo…
 
-- **Nativo y ligero:** Rust + egui (OpenGL) + `alacritty_terminal`. Unos 70 MB
-  al arrancar y unos 80 MB con cuatro paneles abiertos. Linux, macOS y Windows.
+- **Nativo y ligero:** Rust + egui (OpenGL) + `alacritty_terminal`. Unos 40 MB
+  al arrancar; Chromium solo cuenta si abres una página. Linux, macOS y Windows.
 - **Los worktrees siguen vivos:** al cambiar de worktree, sus terminales siguen
   ejecutándose; un punto en la barra lateral avisa de que hay salida nueva.
 - **Varios repos** en la barra lateral, guardados entre sesiones.
@@ -18,7 +18,7 @@ desplaza para que el panel con el foco se vea entero. En cada panel corre lo que
 
 ```bash
 cargo build --release
-./target/release/refiner-desktop [ruta-a-un-repo]
+./target/release/tomasa [ruta-a-un-repo]
 ```
 
 Cada terminal recibe `REFINER_ROOT_PATH`, `REFINER_WORKTREE_PATH` y
@@ -58,7 +58,7 @@ cualquier programa (claude, nvim…); y como las terminales no distinguen
 ## Las terminales sobreviven a la ventana
 
 En Linux y macOS las shells no viven en la ventana sino en un proceso aparte,
-`refiner-desktop --server`, que la app arranca sola. Cerrar la app (o que se
+`tomasa --server`, que la app arranca sola. Cerrar la app (o que se
 cuelgue) no para lo que corre en sus paneles: un claude a medias, un servidor,
 unos tests. Al abrirla de nuevo, cada panel vuelve a su worktree con su
 pantalla y su historial, incluido lo que salió mientras estaba cerrada.
@@ -112,7 +112,7 @@ unos 400 MB entre todos sus procesos.
 
 `Mod+,` (o el botón de abajo en la barra lateral) abre los ajustes: el tema, la fuente, el espacio entre paneles, el historial, la tecla Mod y todos los atajos
 agrupados por función (clic en uno y pulsa la combinación nueva; × lo quita). Se guardan en
-`~/.config/refiner-desktop/config.toml` (en macOS, `~/Library/Application Support`;
+`~/.config/tomasa/config.toml` (en macOS, `~/Library/Application Support`;
 en Windows, `%APPDATA%`), que también se puede editar a mano: la app lo recarga al
 guardarlo.
 
@@ -122,7 +122,7 @@ Los temas usan el formato `colors.toml` de [Omarchy](https://github.com/basecamp
 - `omarchy` sigue en vivo el tema que tengas puesto en Omarchy;
 - diez temas incluidos (tokyo-night, catppuccin, gruvbox, kanagawa, everforest,
   nord, matte-black y tres claros), y los que tengas instalados en Omarchy;
-- los tuyos: un `<nombre>.toml` en `~/.config/refiner-desktop/themes/`;
+- los tuyos: un `<nombre>.toml` en `~/.config/tomasa/themes/`;
 - `custom`, editable color a color desde los ajustes.
 
 La fuente se elige de una lista con las monoespaciadas instaladas; por defecto, la del sistema (`fc-match monospace`,

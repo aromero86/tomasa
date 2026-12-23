@@ -62,7 +62,13 @@ pub fn config_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
     }?;
-    Some(base.join("refiner-desktop"))
+    let dir = base.join("tomasa");
+    // Its name before it was tomasa: the user's settings and repos move over.
+    let old = base.join("refiner-desktop");
+    if !dir.exists() && old.is_dir() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    Some(dir)
 }
 
 pub fn config_file() -> Option<PathBuf> {
@@ -75,7 +81,7 @@ pub fn themes_dir() -> Option<PathBuf> {
 }
 
 const HEADER: &str = "\
-# refiner-desktop — reloaded as soon as it is saved.
+# tomasa — reloaded as soon as it is saved.
 #
 # theme: \"omarchy\" follows Omarchy's current theme; or the name of a theme
 #   (built in, in ~/.config/omarchy/themes, or a <name>.toml in the themes

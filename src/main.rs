@@ -49,13 +49,13 @@ fn main() -> eframe::Result {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("refiner")
-            .with_app_id("refiner-desktop")
+            .with_title("tomasa")
+            .with_app_id("tomasa")
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
         // ctrl+c, ctrl+v and ctrl+x belong to the programs in the terminals.
         clipboard_shortcuts: false,
         ..Default::default()
     };
-    eframe::run_native("refiner", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, start)))))
+    eframe::run_native("tomasa", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, start)))))
 }

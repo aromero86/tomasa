@@ -2593,21 +2593,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "refiner-desktop"
-version = "0.1.0"
-dependencies = [
- "alacritty_terminal",
- "eframe",
- "egui_webview",
- "fontdb",
- "libc",
- "serde",
- "serde_json",
- "toml",
- "toml_edit",
-]
-
-[[package]]
 name = "regex"
 version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3203,6 +3188,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "pin-project-lite",
+]
+
+[[package]]
+name = "tomasa"
+version = "0.1.0"
+dependencies = [
+ "alacritty_terminal",
+ "eframe",
+ "egui_webview",
+ "fontdb",
+ "libc",
+ "serde",
+ "serde_json",
+ "toml",
+ "toml_edit",
 ]
 
 [[package]]
