@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -29,6 +29,8 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 
+use crate::link::{Link, Sink};
+use crate::server::{SessionInfo, Size as WinSize, Spawn};
 use crate::theme::Theme;
 
 const PAD: f32 = 6.0;
@@ -40,11 +42,36 @@ pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Where a terminal's shell runs: in this window (its PTY read by
+/// alacritty's own thread), or in the terminals' server, which outlives it.
+#[derive(Clone)]
+enum Io {
+    Local(EventLoopSender),
+    Server(Arc<Link>, u64),
+}
+
+impl Io {
+    fn input(&self, bytes: Cow<'static, [u8]>) {
+        match self {
+            Io::Local(tx) => {
+                let _ = tx.send(Msg::Input(bytes));
+            }
+            Io::Server(link, id) => link.input(*id, &bytes),
+        }
+    }
+}
+
 /// What the PTY thread tells the UI, without ever taking the terminal lock
 /// (the thread holds it while it parses).
 struct Shared {
     ctx: egui::Context,
-    sender: OnceLock<EventLoopSender>,
+    io: OnceLock<Io>,
+    /// Output kept from before this window is being parsed: the questions in
+    /// it (where is the cursor, which colours) were answered long ago.
+    replaying: AtomicBool,
+    /// From the server: what runs in the foreground, and the shell.
+    foreground: Mutex<Option<String>>,
+    shell: Mutex<Option<String>>,
     title: Mutex<Option<String>>,
     clipboard: Mutex<Option<String>>,
     size: Mutex<WindowSize>,
@@ -63,8 +90,35 @@ impl Shared {
         if bytes.is_empty() {
             return;
         }
-        if let Some(s) = self.sender.get() {
-            let _ = s.send(Msg::Input(bytes));
+        if let Some(io) = self.io.get() {
+            io.input(bytes);
+        }
+    }
+
+    /// An answer of the terminal's own to the program: not while replaying.
+    fn answer(&self, bytes: Vec<u8>) {
+        if !self.replaying.load(Ordering::Relaxed) {
+            self.write(bytes);
+        }
+    }
+
+    /// New output: what waited for the prompt goes in, and the UI hears it.
+    fn on_output(&self) {
+        // The shell's first output: a moment for the prompt to finish, then
+        // what was waiting for it, so it is not echoed twice.
+        if let Some(bytes) = self.pending.lock().unwrap().take() {
+            if let Some(io) = self.io.get().cloned() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    io.input(bytes.into());
+                });
+            }
+        }
+        if self.visible.load(Ordering::Relaxed) {
+            self.ctx.request_repaint();
+        } else if !self.unseen.swap(true, Ordering::Relaxed) {
+            // Off screen: one repaint, for the "new output" dot.
+            self.ctx.request_repaint();
         }
     }
 }
@@ -76,24 +130,7 @@ impl EventListener for Listener {
     fn send_event(&self, event: TEvent) {
         let s = &self.0;
         match event {
-            TEvent::Wakeup => {
-                // The shell's first output: a moment for the prompt to finish,
-                // then what was waiting for it, so it is not echoed twice.
-                if let Some(bytes) = s.pending.lock().unwrap().take() {
-                    if let Some(tx) = s.sender.get().cloned() {
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(150));
-                            let _ = tx.send(Msg::Input(bytes.into()));
-                        });
-                    }
-                }
-                if s.visible.load(Ordering::Relaxed) {
-                    s.ctx.request_repaint();
-                } else if !s.unseen.swap(true, Ordering::Relaxed) {
-                    // Off screen: one repaint, for the "new output" dot.
-                    s.ctx.request_repaint();
-                }
-            }
+            TEvent::Wakeup => s.on_output(),
             TEvent::Title(t) => {
                 *s.title.lock().unwrap() = Some(t);
                 s.ctx.request_repaint();
@@ -103,14 +140,14 @@ impl EventListener for Listener {
                 *s.clipboard.lock().unwrap() = Some(text);
                 s.ctx.request_repaint();
             }
-            TEvent::PtyWrite(text) => s.write(text.into_bytes()),
+            TEvent::PtyWrite(text) => s.answer(text.into_bytes()),
             TEvent::ColorRequest(index, format) => {
                 let c = Theme::get().color_at(index);
-                s.write(format(Rgb { r: c.r(), g: c.g(), b: c.b() }).into_bytes());
+                s.answer(format(Rgb { r: c.r(), g: c.g(), b: c.b() }).into_bytes());
             }
             TEvent::TextAreaSizeRequest(format) => {
                 let size = *s.size.lock().unwrap();
-                s.write(format(size).into_bytes());
+                s.answer(format(size).into_bytes());
             }
             TEvent::Bell => {
                 s.bell.store(true, Ordering::Relaxed);
@@ -177,33 +214,100 @@ pub struct Terminal {
     mouse_down: Option<u8>,
     /// Shape, screen row and column of the cursor in the last snapshot.
     cursor: (CursorShape, i32, usize),
-    /// The PTY's master side, to ask which process group is in the foreground.
+    /// A shell of this window: the PTY's master side, to ask which process
+    /// group is in the foreground, and the shell's pid. The server asks for
+    /// its own and says.
     #[cfg(unix)]
-    master: std::fs::File,
-    #[cfg(unix)]
-    shell_pid: i32,
+    local: Option<(std::fs::File, i32)>,
     foreground: std::cell::RefCell<(Option<std::time::Instant>, Option<String>)>,
+    /// What the server keeps for the next window: worktree, repo, titles.
+    meta: serde_json::Value,
 }
 
+/// A window closing lets go of its terminals: those in the server live on.
+/// Closing a pane is `kill`.
 impl Drop for Terminal {
     fn drop(&mut self) {
-        if let Some(s) = self.shared.sender.get() {
-            let _ = s.send(Msg::Shutdown);
+        match self.shared.io.get() {
+            Some(Io::Local(tx)) => {
+                let _ = tx.send(Msg::Shutdown);
+            }
+            Some(Io::Server(link, id)) => link.forget(*id),
+            None => {}
         }
     }
 }
 
+/// A server terminal's grid, fed with what the server sends.
+struct Feed {
+    term: Arc<FairMutex<Term<Listener>>>,
+    parser: alacritty_terminal::vte::ansi::Processor,
+    shared: Arc<Shared>,
+}
+
+impl Sink for Feed {
+    fn output(&mut self, bytes: &[u8], replay: bool) {
+        self.shared.replaying.store(replay, Ordering::Relaxed);
+        {
+            let mut term = self.term.lock();
+            self.parser.advance(&mut *term, bytes);
+        }
+        if replay {
+            self.shared.ctx.request_repaint();
+        } else {
+            self.shared.on_output();
+        }
+    }
+
+    fn replay_end(&mut self) {
+        self.shared.replaying.store(false, Ordering::Relaxed);
+        self.shared.ctx.request_repaint();
+    }
+
+    fn exited(&mut self) {
+        self.shared.exited.store(true, Ordering::Relaxed);
+        self.shared.ctx.request_repaint();
+    }
+
+    fn foreground(&mut self, name: Option<String>) {
+        *self.shared.foreground.lock().unwrap() = name;
+        self.shared.ctx.request_repaint();
+    }
+}
+
+fn new_shared(ctx: &egui::Context, size: WindowSize) -> Arc<Shared> {
+    Arc::new(Shared {
+        ctx: ctx.clone(),
+        io: OnceLock::new(),
+        replaying: AtomicBool::new(false),
+        foreground: Mutex::new(None),
+        shell: Mutex::new(None),
+        title: Mutex::new(None),
+        clipboard: Mutex::new(None),
+        size: Mutex::new(size),
+        exited: AtomicBool::new(false),
+        unseen: AtomicBool::new(false),
+        bell: AtomicBool::new(false),
+        visible: AtomicBool::new(false),
+        pending: Mutex::new(None),
+    })
+}
+
 impl Terminal {
-    /// Starts the user's shell in `cwd`.
+    /// Starts the user's shell in `cwd`: in the server when there is one,
+    /// so that it outlives the window, else in the window. `meta` is what
+    /// the server keeps for the next window.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         ctx: &egui::Context,
+        link: Option<&Arc<Link>>,
         cwd: &Path,
         name: String,
         env: HashMap<String, String>,
         font: &TermFont,
         scrollback: usize,
+        meta: serde_json::Value,
     ) -> Result<Self, String> {
-        let id = next_id();
         let (cols, lines) = (80, 24);
         let size = WindowSize {
             num_lines: lines as u16,
@@ -211,19 +315,20 @@ impl Terminal {
             cell_width: font.cell.x as u16,
             cell_height: font.cell.y as u16,
         };
-        let shared = Arc::new(Shared {
-            ctx: ctx.clone(),
-            sender: OnceLock::new(),
-            title: Mutex::new(None),
-            clipboard: Mutex::new(None),
-            size: Mutex::new(size),
-            exited: AtomicBool::new(false),
-            unseen: AtomicBool::new(false),
-            bell: AtomicBool::new(false),
-            visible: AtomicBool::new(false),
-            pending: Mutex::new(None),
-        });
+        let shared = new_shared(ctx, size);
         let listener = Listener(shared.clone());
+        let config = Config { scrolling_history: scrollback, ..Default::default() };
+        let term = Arc::new(FairMutex::new(Term::new(config, &Size { cols, lines }, listener.clone())));
+
+        if let Some(link) = link {
+            let sid = crate::link::new_id();
+            let _ = shared.io.set(Io::Server(link.clone(), sid));
+            let req = Spawn { cwd: cwd.to_path_buf(), env, cols: cols as u16, rows: lines as u16, cell_w: size.cell_width, cell_h: size.cell_height, meta: meta.clone() };
+            let feed = Feed { term: term.clone(), parser: Default::default(), shared: shared.clone() };
+            link.spawn(sid, &req, Box::new(feed));
+            return Ok(Self::with(name, None, term, shared, cols, lines, meta, None));
+        }
+
         let opts = tty::Options {
             shell: None,
             working_directory: Some(cwd.to_path_buf()),
@@ -231,22 +336,69 @@ impl Terminal {
             env,
             ..Default::default()
         };
-        let pty = tty::new(&opts, size, id).map_err(|e| format!("no se pudo abrir el PTY: {e}"))?;
+        let pty = tty::new(&opts, size, next_id()).map_err(|e| format!("no se pudo abrir el PTY: {e}"))?;
         #[cfg(unix)]
-        let master = pty.file().try_clone().map_err(|e| format!("no se pudo abrir el PTY: {e}"))?;
-        #[cfg(unix)]
-        let shell_pid = pty.child().id() as i32;
-        let config = Config { scrolling_history: scrollback, ..Default::default() };
-        let term = Term::new(config, &Size { cols, lines }, listener.clone());
-        let term = Arc::new(FairMutex::new(term));
+        let local = Some((pty.file().try_clone().map_err(|e| format!("no se pudo abrir el PTY: {e}"))?, pty.child().id() as i32));
+        #[cfg(not(unix))]
+        let local = None::<()>;
         let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)
             .map_err(|e| format!("no se pudo arrancar la terminal: {e}"))?;
-        let _ = shared.sender.set(event_loop.channel());
+        let _ = shared.io.set(Io::Local(event_loop.channel()));
         event_loop.spawn();
-        Ok(Self {
-            id,
+        #[cfg(not(unix))]
+        let _ = local;
+        Ok(Self::with(
             name,
-            custom_title: None,
+            None,
+            term,
+            shared,
+            cols,
+            lines,
+            meta,
+            #[cfg(unix)]
+            local,
+            #[cfg(not(unix))]
+            None,
+        ))
+    }
+
+    /// A terminal the server kept from an earlier window: its output comes
+    /// back first, then the live one.
+    pub fn attach(ctx: &egui::Context, link: &Arc<Link>, info: &SessionInfo, font: &TermFont, scrollback: usize) -> Self {
+        // The grid it was printed at, so the history comes back as it was;
+        // the pane's own size follows when it is first shown.
+        let (cols, lines) = (info.cols.max(2) as usize, info.rows.max(1) as usize);
+        let size = WindowSize { num_lines: lines as u16, num_cols: cols as u16, cell_width: font.cell.x as u16, cell_height: font.cell.y as u16 };
+        let shared = new_shared(ctx, size);
+        *shared.shell.lock().unwrap() = info.shell.clone();
+        *shared.foreground.lock().unwrap() = info.foreground.clone();
+        let _ = shared.io.set(Io::Server(link.clone(), info.id));
+        let listener = Listener(shared.clone());
+        let config = Config { scrolling_history: scrollback, ..Default::default() };
+        let term = Arc::new(FairMutex::new(Term::new(config, &Size { cols, lines }, listener)));
+        let feed = Feed { term: term.clone(), parser: Default::default(), shared: shared.clone() };
+        link.attach(info.id, Box::new(feed));
+        let name = info.meta.get("name").and_then(|v| v.as_str()).unwrap_or("terminal").to_owned();
+        let custom = info.meta.get("custom_title").and_then(|v| v.as_str()).map(str::to_owned);
+        Self::with(name, custom, term, shared, cols, lines, info.meta.clone(), None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with(
+        name: String,
+        custom_title: Option<String>,
+        term: Arc<FairMutex<Term<Listener>>>,
+        shared: Arc<Shared>,
+        cols: usize,
+        lines: usize,
+        meta: serde_json::Value,
+        #[cfg(unix)] local: Option<(std::fs::File, i32)>,
+        #[cfg(not(unix))] _local: Option<()>,
+    ) -> Self {
+        Self {
+            id: next_id(),
+            name,
+            custom_title,
             term,
             shared,
             cols,
@@ -258,12 +410,40 @@ impl Terminal {
             mouse_down: None,
             cursor: (CursorShape::Hidden, 0, 0),
             #[cfg(unix)]
-            master,
-            #[cfg(unix)]
-            shell_pid,
+            local,
             foreground: std::cell::RefCell::new((None, None)),
-        })
+            meta,
+        }
     }
+
+    /// Ends it: its shell is hung up, wherever it runs.
+    pub fn kill(&self) {
+        match self.shared.io.get() {
+            Some(Io::Local(tx)) => {
+                let _ = tx.send(Msg::Shutdown);
+            }
+            Some(Io::Server(link, id)) => link.kill(*id),
+            None => {}
+        }
+    }
+
+    /// The worktree it was opened in (kept in the server, for the next window).
+    pub fn worktree(&self) -> Option<PathBuf> {
+        self.meta.get("worktree").and_then(|v| v.as_str()).map(PathBuf::from)
+    }
+
+    /// A title of the user's: kept in the server too.
+    pub fn set_custom_title(&mut self, title: Option<String>) {
+        self.custom_title = title;
+        self.meta["custom_title"] = match &self.custom_title {
+            Some(t) => serde_json::Value::String(t.clone()),
+            None => serde_json::Value::Null,
+        };
+        if let Some(Io::Server(link, id)) = self.shared.io.get() {
+            link.meta(*id, &self.meta);
+        }
+    }
+
 
     /// What its tab says: the program running in it (`lazygit`, `claude`), or,
     /// at the shell's prompt, the title the shell set without its `user@host:`.
@@ -301,30 +481,30 @@ impl Terminal {
         cache.1.clone()
     }
 
-    #[cfg(unix)]
     fn query_foreground(&self) -> Option<String> {
-        use std::os::fd::AsRawFd;
-        // SAFETY: a plain query on a descriptor we own.
-        let pgid = unsafe { libc::tcgetpgrp(self.master.as_raw_fd()) };
-        if pgid <= 0 || pgid == self.shell_pid {
-            return None;
+        #[cfg(unix)]
+        if let Some((master, shell_pid)) = &self.local {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a plain query on a descriptor we own.
+            let pgid = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+            if pgid <= 0 || pgid == *shell_pid {
+                return None;
+            }
+            return crate::server::process_name(pgid);
         }
-        process_name(pgid)
+        self.shared.foreground.lock().unwrap().clone()
     }
 
-    #[cfg(not(unix))]
-    fn query_foreground(&self) -> Option<String> {
-        None
-    }
-
-    #[cfg(unix)]
     fn shell_name(&self) -> Option<String> {
-        process_name(self.shell_pid)
-    }
-
-    #[cfg(not(unix))]
-    fn shell_name(&self) -> Option<String> {
-        None
+        #[cfg(unix)]
+        if let Some((_, shell_pid)) = &self.local {
+            return crate::server::process_name(*shell_pid);
+        }
+        // From the server; until it says, the user's shell.
+        self.shared.shell.lock().unwrap().clone().or_else(|| {
+            let sh = std::env::var("SHELL").ok()?;
+            Some(Path::new(&sh).file_name()?.to_string_lossy().into_owned())
+        })
     }
 
     pub fn exited(&self) -> bool {
@@ -368,8 +548,15 @@ impl Terminal {
         };
         *self.shared.size.lock().unwrap() = size;
         self.term.lock().resize(Size { cols, lines });
-        if let Some(s) = self.shared.sender.get() {
-            let _ = s.send(Msg::Resize(size));
+        match self.shared.io.get() {
+            Some(Io::Local(tx)) => {
+                let _ = tx.send(Msg::Resize(size));
+            }
+            Some(Io::Server(link, id)) => link.resize(
+                *id,
+                WinSize { cols: size.num_cols, rows: size.num_lines, cell_w: size.cell_width, cell_h: size.cell_height },
+            ),
+            None => {}
         }
     }
 
@@ -762,26 +949,6 @@ impl Terminal {
         }
         painter.text(Pos2::new(x, y), Align2::LEFT_TOP, s, fid.clone(), cell.fg);
     }
-}
-
-#[cfg(target_os = "linux")]
-fn process_name(pid: i32) -> Option<String> {
-    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    let name = name.trim();
-    (!name.is_empty()).then(|| name.to_owned())
-}
-
-#[cfg(target_os = "macos")]
-fn process_name(pid: i32) -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: the buffer outlives the call and its size is passed along.
-    let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn process_name(_pid: i32) -> Option<String> {
-    None
 }
 
 fn resolve(color: Color, colors: &alacritty_terminal::term::color::Colors, theme: &Theme) -> Color32 {

@@ -78,7 +78,11 @@ impl Workspace {
         self.browsers.iter().find(|b| b.id == id)
     }
 
+    /// Closes a pane: a terminal's shell ends with it.
     fn remove(&mut self, id: u64) {
+        if let Some(t) = self.terms.iter().find(|t| t.id == id) {
+            t.kill();
+        }
         self.terms.retain(|t| t.id != id);
         self.browsers.retain(|b| b.id != id);
         self.strip.remove(id);
@@ -156,6 +160,9 @@ pub struct App {
     renaming: Option<(u64, String)>,
     /// A short message at the bottom, and when it appeared.
     toast: Option<(String, Instant)>,
+    /// The terminals' server, where the shells outlive the window; `None`
+    /// where there is none (they then live in the window).
+    link: Option<std::sync::Arc<crate::link::Link>>,
     /// config.toml has an error: what the app runs with are the defaults, and
     /// saving them would wipe the user's file. Kept until it parses again.
     config_broken: Option<String>,
@@ -184,6 +191,7 @@ impl App {
             renaming: None,
             toast: None,
             config_broken: None,
+            link: None,
         };
         app.apply_config(&cc.egui_ctx);
         if let Some(e) = config_error {
@@ -192,6 +200,11 @@ impl App {
         }
         for path in crate::store::load_repos() {
             app.add_repo_path(&path, false);
+        }
+        // The terminals of the last window, still running in the server.
+        if let Some((link, sessions)) = crate::link::Link::connect() {
+            app.link = Some(link);
+            app.restore(&cc.egui_ctx, &sessions);
         }
         if let Some(path) = start {
             match git::main_worktree(&path) {
@@ -213,6 +226,39 @@ impl App {
         }
         app.refresh_all(&cc.egui_ctx);
         app
+    }
+
+    /// Puts the server's terminals back in their worktrees, in the order they
+    /// were opened. A worktree's repo off the list comes back on it; a
+    /// worktree gone keeps a row while it has panes, as when it goes later.
+    fn restore(&mut self, ctx: &egui::Context, sessions: &[crate::server::SessionInfo]) {
+        let Some(link) = self.link.clone() else { return };
+        let font = self.term_font(ctx);
+        for info in sessions {
+            let t = Terminal::attach(ctx, &link, info, &font, self.config.scrollback);
+            let Some(worktree) = t.worktree() else {
+                // Not one of ours to place: leave it running, unseen.
+                link.forget(info.id);
+                continue;
+            };
+            let repo = info.meta.get("repo").and_then(|v| v.as_str()).map(PathBuf::from);
+            if self.repo_of(&worktree).is_none() {
+                if let Some(repo) = &repo {
+                    if !self.repos.iter().any(|r| &r.path == repo) {
+                        self.add_repo_path(repo, true);
+                    }
+                    if let Some(r) = self.repos.iter_mut().find(|r| &r.path == repo) {
+                        if !r.worktrees.iter().any(|w| w.path == worktree) {
+                            r.worktrees.push(Worktree { path: worktree.clone(), branch: None, is_main: false, changes: None, gone: true });
+                        }
+                    }
+                }
+            }
+            self.spaces.entry(worktree).or_default().add(t);
+        }
+        for space in self.spaces.values_mut() {
+            space.strip.focus_edge(false);
+        }
     }
 
     fn add_repo_path(&mut self, path: &Path, save: bool) {
@@ -323,7 +369,7 @@ impl App {
                 Job::Closing(path) => {
                     // A process still in the folder would keep it (and on
                     // Windows, block the removal).
-                    self.spaces.remove(&path);
+                    self.close_space(&path);
                 }
                 Job::Removed(repo, path, result) => match result {
                     Ok(()) => {
@@ -378,9 +424,14 @@ impl App {
         let env = pane_env(repo, worktree, setup);
         let space = self.spaces.entry(worktree.to_path_buf()).or_default();
         let name = format!("terminal {}", space.len() + 1);
-        match Terminal::spawn(ctx, worktree, name, env, &font, self.config.scrollback) {
+        let meta = serde_json::json!({
+            "worktree": worktree.to_string_lossy(),
+            "repo": repo.to_string_lossy(),
+            "name": name,
+        });
+        match Terminal::spawn(ctx, self.link.as_ref(), worktree, name, env, &font, self.config.scrollback, meta) {
             Ok(mut t) => {
-                t.custom_title = title.filter(|s| !s.trim().is_empty());
+                t.set_custom_title(title.filter(|s| !s.trim().is_empty()));
                 if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
                     t.type_when_ready(&cmd);
                 }
@@ -426,6 +477,15 @@ impl App {
         if let Some(space) = self.spaces.get_mut(worktree) {
             space.remove(id);
             self.focus_terminal = true;
+        }
+    }
+
+    /// Closes every pane of a worktree, ending its shells.
+    fn close_space(&mut self, path: &Path) {
+        if let Some(space) = self.spaces.remove(path) {
+            for t in &space.terms {
+                t.kill();
+            }
         }
     }
 
@@ -1006,7 +1066,7 @@ impl App {
             self.dialog = Some(Dialog::RemoveWorktree { repo, path, label, force: false, error: None, busy: false });
         }
         if let Some(p) = forget {
-            self.spaces.remove(&p);
+            self.close_space(&p);
             for r in &mut self.repos {
                 r.worktrees.retain(|w| w.path != p);
             }
@@ -1036,8 +1096,9 @@ impl App {
     /// Takes the repo off the list; its panes close with it.
     fn forget_repo(&mut self, p: &Path) {
         if let Some(r) = self.repos.iter().find(|r| r.path == p) {
-            for w in &r.worktrees {
-                self.spaces.remove(&w.path);
+            let paths: Vec<PathBuf> = r.worktrees.iter().map(|w| w.path.clone()).collect();
+            for p in paths {
+                self.close_space(&p);
             }
         }
         self.repos.retain(|r| r.path != p);
@@ -1136,7 +1197,7 @@ impl App {
                     HeaderAction::Close => close = Some(*id),
                     HeaderAction::Rename => *renaming = Some((*id, t.custom_title.clone().unwrap_or_default())),
                     HeaderAction::Renamed(title) => {
-                        t.custom_title = title;
+                        t.set_custom_title(title);
                         rename_done = true;
                     }
                 }

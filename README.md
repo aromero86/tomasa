@@ -55,6 +55,18 @@ cualquier programa (claude, nvim…); y como las terminales no distinguen
 | `Mod2++` `Mod2+-` `Mod2+0` | Tamaño de letra |
 | `Mod+,` | Ajustes |
 
+## Las terminales sobreviven a la ventana
+
+En Linux y macOS las shells no viven en la ventana sino en un proceso aparte,
+`refiner-desktop --server`, que la app arranca sola. Cerrar la app (o que se
+cuelgue) no para lo que corre en sus paneles: un claude a medias, un servidor,
+unos tests. Al abrirla de nuevo, cada panel vuelve a su worktree con su
+pantalla y su historial, incluido lo que salió mientras estaba cerrada.
+
+Cerrar un panel sí termina su shell. El servidor se va solo unos segundos
+después de quedarse sin terminales y sin ventanas. Si no puede arrancar (y en
+Windows), las terminales viven en la ventana, como antes.
+
 ## Cómo se crea cada worktree
 
 Cada repo se configura por separado: el engranaje junto a su nombre en la barra

@@ -3,7 +3,9 @@
 
 mod app;
 mod browser;
+mod link;
 mod portless;
+mod server;
 mod config;
 mod fonts;
 mod git;
@@ -18,6 +20,13 @@ mod strip;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    // The terminals' server: a process of its own, with nothing of the window.
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--server") {
+        server::run();
+        return Ok(());
+    }
+
     // First of all: Chromium runs its helper processes (renderer, GPU…) from
     // this same executable, and in one of those this hands the process over
     // to CEF and never returns. In the app it only gets ready: CEF starts
