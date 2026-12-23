@@ -40,6 +40,8 @@ cualquier programa (claude, nvim…); y como las terminales no distinguen
 | `Mod+Inicio` / `Mod+Fin` | Foco al primer / último panel |
 | `Mod2+←→` | Mover la columna por la tira |
 | `Mod+E` | Renombrar el panel |
+| `Mod+O` | Abrir la página del worktree |
+| `Mod+B` | Barra lateral compacta |
 | `Mod+R` | Ancho siguiente: ⅓ → ½ → ⅔ → completo |
 | `Mod+-` / `Mod++` | Estrechar / ensanchar un 10 % (o arrastra el borde derecho) |
 | `Mod+F` | Maximizar la columna, y volver |
@@ -52,6 +54,26 @@ cualquier programa (claude, nvim…); y como las terminales no distinguen
 | `Shift+PgUp PgDn`, rueda | Historial (5.000 líneas por terminal) |
 | `Mod2++` `Mod2+-` `Mod2+0` | Tamaño de letra |
 | `Mod+,` | Ajustes |
+
+## Cómo se crea cada worktree
+
+Cada repo se configura por separado: el engranaje junto a su nombre en la barra
+lateral (o «Configurar…» en el diálogo de worktree nuevo) abre una ventana con:
+
+- **Dónde:** una plantilla, `../{repo}-{rama}` por defecto, con la ruta que sale;
+- **Desde qué rama** salen las nuevas (por defecto, la principal del remoto);
+- **Qué archivos copiar** del principal: los ignorados por git, a marcar (`.env`…);
+- **Preparar:** lo que se ejecuta al crearlo, en un panel que se queda abierto;
+- **Paneles:** los que abre (título y comando: `claude`, `lazygit`…);
+- **Antes de borrarlo:** p. ej. `docker compose down`;
+- **Un puerto propio** para cada worktree, en `$REFINER_PORT`;
+- **La URL** de cada worktree (`http://localhost:$REFINER_PORT`): la barra lateral
+  marca los que tienen el servidor en marcha, y `Mod+O` la abre (en Omarchy, como
+  web app).
+
+Se guarda en el repo, en `refiner.toml` (`[worktree]`) y `.worktreeinclude`, los
+mismos archivos que lee [refiner](../refiner), así que lo comparte el equipo y
+funciona igual en las dos apps; los puertos también se reparten en común.
 
 ## Ajustes, atajos y temas
 

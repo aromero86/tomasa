@@ -55,7 +55,7 @@ pub fn tabs(ui: &mut egui::Ui, tab: &mut Tab) -> bool {
 }
 
 /// A section: a title, an optional line under it, and room around.
-fn section(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
+pub fn section(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
     let theme = Theme::get();
     ui.add_space(22.0);
     ui.label(RichText::new(title).size(15.0).strong().color(theme.fg));
@@ -67,7 +67,7 @@ fn section(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
 }
 
 /// A labelled setting: the label in a fixed column, the control after it.
-fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     let theme = Theme::get();
     ui.horizontal(|ui| {
         ui.set_min_height(30.0);

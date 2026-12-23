@@ -5,10 +5,12 @@ mod app;
 mod config;
 mod fonts;
 mod git;
+mod repo_dialog;
 mod settings;
 mod store;
 mod term;
 mod theme;
+mod worktree_setup;
 mod strip;
 
 use std::path::PathBuf;

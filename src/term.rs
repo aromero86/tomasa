@@ -48,6 +48,8 @@ struct Shared {
     unseen: AtomicBool,
     bell: AtomicBool,
     visible: AtomicBool,
+    /// Typed into the shell once it has drawn its prompt.
+    pending: Mutex<Option<Vec<u8>>>,
 }
 
 impl Shared {
@@ -70,6 +72,16 @@ impl EventListener for Listener {
         let s = &self.0;
         match event {
             TEvent::Wakeup => {
+                // The shell's first output: a moment for the prompt to finish,
+                // then what was waiting for it, so it is not echoed twice.
+                if let Some(bytes) = s.pending.lock().unwrap().take() {
+                    if let Some(tx) = s.sender.get().cloned() {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            let _ = tx.send(Msg::Input(bytes.into()));
+                        });
+                    }
+                }
                 if s.visible.load(Ordering::Relaxed) {
                     s.ctx.request_repaint();
                 } else if !s.unseen.swap(true, Ordering::Relaxed) {
@@ -204,6 +216,7 @@ impl Terminal {
             unseen: AtomicBool::new(false),
             bell: AtomicBool::new(false),
             visible: AtomicBool::new(false),
+            pending: Mutex::new(None),
         });
         let listener = Listener(shared.clone());
         let opts = tty::Options {
@@ -328,6 +341,12 @@ impl Terminal {
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         self.shared.write(bytes);
+    }
+
+    /// Types `line` into the shell as soon as it shows its prompt.
+    pub fn type_when_ready(&self, line: &str) {
+        let text = format!("{}\r", line.trim().replace('\n', "\r"));
+        *self.shared.pending.lock().unwrap() = Some(text.into_bytes());
     }
 
     fn resize(&mut self, cols: usize, lines: usize, font: &TermFont) {

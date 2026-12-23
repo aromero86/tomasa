@@ -96,50 +96,69 @@ pub fn count_changes(path: &Path) -> Option<usize> {
     Some(out.lines().filter(|l| !l.is_empty()).count())
 }
 
-/// Where a new worktree for `branch` goes: next to the main one, named after
-/// it and the branch (`app` + `feat/x` → `../app-feat-x`), as refiner does.
-pub fn worktree_path_for(main: &Path, branch: &str) -> PathBuf {
-    let slug: String = branch
-        .chars()
-        .map(|c| if c == '/' || c == '\\' { '-' } else { c })
-        .collect::<String>()
-        .trim_start_matches(['-', '.'])
-        .to_owned();
-    let name = main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    main.parent().unwrap_or(main).join(format!("{name}-{slug}"))
-}
-
-/// What a new branch starts from: the remote's default branch when there is
-/// one (`origin/main`), so it does not inherit whatever is checked out.
-fn default_base(repo: &Path) -> Option<String> {
+/// What a new branch starts from by default: the remote's default branch
+/// when there is one (`origin/main`), so it does not inherit whatever is
+/// checked out.
+pub fn default_base(repo: &Path) -> Option<String> {
     let r = git(repo, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok()?;
     let r = r.trim();
     (!r.is_empty()).then(|| r.to_owned())
 }
 
-/// Creates a worktree on `branch`: checked out if the branch exists, created
-/// from the default base otherwise. `--no-track`, or `git pull` on the feature
-/// branch would pull the base into it.
-pub fn add_worktree(repo: &Path, branch: &str) -> Result<PathBuf, String> {
+/// The branches a new one can start from: local ones, then remote ones.
+pub fn branches(repo: &Path) -> Vec<String> {
+    let list = |refs: &str| git(repo, &["for-each-ref", "--format=%(refname:short)", refs]).unwrap_or_default();
+    let mut out: Vec<String> = list("refs/heads").lines().map(str::trim).filter(|b| !b.is_empty()).map(str::to_owned).collect();
+    // `origin/HEAD` is only a pointer; it shortens to a bare `origin`.
+    out.extend(list("refs/remotes").lines().map(str::trim).filter(|b| b.contains('/') && !b.ends_with("/HEAD")).map(str::to_owned));
+    out
+}
+
+/// Files git ignores in a worktree, relative to it, folders listed whole
+/// (`node_modules/`), for `.worktreeinclude` to pick from.
+pub fn ignored_entries(path: &Path) -> Vec<String> {
+    let out = git(path, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory"]).unwrap_or_default();
+    out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+/// Every ignored file, one by one, to copy the ones `.worktreeinclude` names.
+pub fn ignored_files(path: &Path) -> Result<Vec<String>, String> {
+    let out = git(path, &["ls-files", "--others", "--ignored", "--exclude-standard"])?;
+    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
+}
+
+/// The repo's shared `.git` folder, the same from any of its worktrees.
+pub fn common_dir(path: &Path) -> Option<PathBuf> {
+    let out = git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
+    let p = PathBuf::from(out.trim());
+    (!out.trim().is_empty()).then_some(p)
+}
+
+/// Creates a worktree at `path` on `branch`: checked out if the branch
+/// exists, created from `base` (the default one when empty) otherwise.
+/// `--no-track`, or `git pull` on the feature branch would pull the base in.
+pub fn add_worktree(repo: &Path, branch: &str, path: &Path, base: &str) -> Result<(), String> {
     let branch = branch.trim();
     git(repo, &["check-ref-format", "--branch", branch]).map_err(|_| format!("«{branch}» no es un nombre de rama válido"))?;
-    let path = worktree_path_for(repo, branch);
     if path.exists() {
         return Err(format!("{} ya existe", path.display()));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
     let p = path.to_string_lossy().into_owned();
     let exists = git(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok();
     if exists {
         git(repo, &["worktree", "add", "--", &p, branch])?;
     } else {
-        let base = default_base(repo);
+        let base = if base.trim().is_empty() { default_base(repo) } else { Some(base.trim().to_owned()) };
         let mut args = vec!["worktree", "add", "--no-track", "-b", branch, "--", &p];
         if let Some(b) = base.as_deref() {
             args.push(b);
         }
         git(repo, &args)?;
     }
-    Ok(path)
+    Ok(())
 }
 
 /// Removes a linked worktree. Without `force`, git refuses one with changes,

@@ -22,6 +22,8 @@ pub struct Config {
     pub scrollback: usize,
     /// Pixels between panes, and around them.
     pub gap: f32,
+    /// The rail narrowed to a strip of icons.
+    pub sidebar_compact: bool,
     /// What `mod` stands for in the shortcuts: `ctrl+shift`, `alt`,
     /// `ctrl+alt`, or `super` (cmd, on macOS).
     pub modifier: String,
@@ -42,6 +44,7 @@ impl Default for Config {
             font: String::new(),
             scrollback: 5_000,
             gap: 5.0,
+            sidebar_compact: false,
             modifier: if cfg!(target_os = "macos") { "super" } else { "ctrl+shift" }.into(),
             keys: Action::ALL.iter().map(|a| (a.id().to_owned(), a.defaults().iter().map(|s| (*s).to_owned()).collect())).collect(),
             custom,
@@ -209,10 +212,12 @@ pub enum Action {
     FontSmaller,
     FontReset,
     Settings,
+    ToggleSidebar,
+    OpenBrowser,
 }
 
 impl Action {
-    pub const ALL: [Action; 25] = [
+    pub const ALL: [Action; 27] = [
         Action::NewPane,
         Action::RenamePane,
         Action::ClosePane,
@@ -238,6 +243,8 @@ impl Action {
         Action::FontSmaller,
         Action::FontReset,
         Action::Settings,
+        Action::ToggleSidebar,
+        Action::OpenBrowser,
     ];
 
     pub fn id(self) -> &'static str {
@@ -267,6 +274,8 @@ impl Action {
             Action::FontSmaller => "font_smaller",
             Action::FontReset => "font_reset",
             Action::Settings => "settings",
+            Action::ToggleSidebar => "toggle_sidebar",
+            Action::OpenBrowser => "open_browser",
         }
     }
 
@@ -297,6 +306,8 @@ impl Action {
             Action::FontSmaller => "Letra más pequeña",
             Action::FontReset => "Letra al tamaño por defecto",
             Action::Settings => "Ajustes",
+            Action::ToggleSidebar => "Barra lateral compacta",
+            Action::OpenBrowser => "Abrir la página del worktree",
         }
     }
 
@@ -329,6 +340,8 @@ impl Action {
             Action::FontSmaller => &["mod2+minus", "mod2+slash"],
             Action::FontReset => &["mod2+0"],
             Action::Settings => &["mod+comma"],
+            Action::ToggleSidebar => &["mod+b"],
+            Action::OpenBrowser => &["mod+o"],
         }
     }
 
@@ -337,10 +350,10 @@ impl Action {
         ("Paneles", &[Action::NewPane, Action::ClosePane, Action::RenamePane, Action::Picker]),
         ("Moverse entre paneles", &[Action::FocusLeft, Action::FocusRight, Action::FocusFirst, Action::FocusLast, Action::FocusPaneN]),
         ("Colocar y dimensionar", &[Action::MoveLeft, Action::MoveRight, Action::CycleWidth, Action::Narrower, Action::Wider, Action::Maximize]),
-        ("Worktrees", &[Action::PrevWorktree, Action::NextWorktree, Action::WorktreeN, Action::NewWorktree]),
+        ("Worktrees", &[Action::PrevWorktree, Action::NextWorktree, Action::WorktreeN, Action::NewWorktree, Action::OpenBrowser]),
         ("Portapapeles", &[Action::Copy, Action::Paste]),
         ("Tamaño de letra", &[Action::FontBigger, Action::FontSmaller, Action::FontReset]),
-        ("Aplicación", &[Action::Settings]),
+        ("Aplicación", &[Action::Settings, Action::ToggleSidebar]),
     ];
 
     /// Actions whose shortcut stands for nine: `1..9`.

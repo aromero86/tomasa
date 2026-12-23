@@ -17,12 +17,16 @@ use crate::fonts::MONO_BOLD;
 use crate::git::{self, Worktree};
 use crate::term::{TermFont, Terminal};
 use crate::theme::{self, Theme, ThemeEntry};
+use crate::repo_dialog;
 use crate::settings;
+use crate::worktree_setup::RepoSetup;
 use crate::strip::Strip;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(5);
 /// The strip over each pane with its title.
 const HEADER: f32 = 24.0;
+/// The rail's width when narrowed to icons.
+const RAIL_COMPACT: f32 = 52.0;
 /// How often config.toml and Omarchy's theme are checked for changes.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
 
@@ -32,6 +36,8 @@ struct Repo {
     error: Option<String>,
     refreshing: bool,
     collapsed: bool,
+    /// Each worktree's page, and whether its server answered last time.
+    pages: HashMap<PathBuf, (String, bool)>,
 }
 
 impl Repo {
@@ -73,14 +79,17 @@ impl Workspace {
 }
 
 enum Job {
-    Refreshed(PathBuf, Result<Vec<Worktree>, String>),
+    /// A repo's worktrees, and each one's page with whether its server answers.
+    Refreshed(PathBuf, Result<Vec<Worktree>, String>, HashMap<PathBuf, (String, bool)>),
     Created(PathBuf, Result<PathBuf, String>),
     Removed(PathBuf, PathBuf, Result<(), String>),
 }
 
 enum Dialog {
     AddRepo { input: String, error: Option<String> },
-    NewWorktree { repo: PathBuf, branch: String, error: Option<String>, busy: bool },
+    NewWorktree { repo: PathBuf, branch: String, error: Option<String>, busy: bool, setup: Box<RepoSetup> },
+    /// How the repo makes its worktrees.
+    RepoSetup(Box<repo_dialog::State>),
     RemoveWorktree { repo: PathBuf, path: PathBuf, label: String, force: bool, error: Option<String>, busy: bool },
     /// Jump to any pane of any worktree by typing part of its name.
     Picker { query: String, selected: usize },
@@ -184,7 +193,7 @@ impl App {
         if self.selected.is_none() {
             self.selected = worktrees.first().map(|w| w.path.clone());
         }
-        self.repos.push(Repo { path: path.to_path_buf(), worktrees, error, refreshing: false, collapsed: false });
+        self.repos.push(Repo { path: path.to_path_buf(), worktrees, error, refreshing: false, collapsed: false, pages: HashMap::new() });
         if save {
             self.save_repos();
         }
@@ -212,7 +221,11 @@ impl App {
                     }
                     list
                 });
-                let _ = tx.send(Job::Refreshed(path, result));
+                let pages = match &result {
+                    Ok(list) => pages_of(&path, list),
+                    Err(_) => HashMap::new(),
+                };
+                let _ = tx.send(Job::Refreshed(path, result, pages));
                 ctx.request_repaint();
             });
         }
@@ -221,9 +234,10 @@ impl App {
     fn poll_jobs(&mut self, ctx: &egui::Context) {
         while let Ok(job) = self.jobs_rx.try_recv() {
             match job {
-                Job::Refreshed(path, result) => {
+                Job::Refreshed(path, result, pages) => {
                     if let Some(repo) = self.repos.iter_mut().find(|r| r.path == path) {
                         repo.refreshing = false;
+                        repo.pages = pages;
                         match result {
                             Ok(list) => {
                                 repo.worktrees = list;
@@ -239,7 +253,7 @@ impl App {
                     Ok(path) => {
                         self.dialog = None;
                         self.selected = Some(path.clone());
-                        self.open_terminal(ctx, &path, &repo);
+                        self.open_initial_panes(ctx, &path, &repo);
                         self.refresh_all(ctx);
                     }
                     Err(e) => {
@@ -287,21 +301,50 @@ impl App {
     }
 
     fn open_terminal(&mut self, ctx: &egui::Context, worktree: &Path, repo: &Path) {
+        let setup = RepoSetup::load(repo);
+        self.open_pane(ctx, worktree, repo, &setup, None, None);
+    }
+
+    /// A pane in `worktree`, with a title of its own and a command typed into
+    /// its shell (which stays when the command ends), if given.
+    fn open_pane(&mut self, ctx: &egui::Context, worktree: &Path, repo: &Path, setup: &RepoSetup, title: Option<String>, command: Option<String>) {
         let font = self.term_font(ctx);
-        let mut env = HashMap::new();
-        env.insert("TERM_PROGRAM".into(), "refiner-desktop".into());
-        env.insert("REFINER_ROOT_PATH".into(), repo.to_string_lossy().into_owned());
-        env.insert("REFINER_WORKTREE_PATH".into(), worktree.to_string_lossy().into_owned());
-        let name_of = worktree.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        env.insert("REFINER_WORKTREE_NAME".into(), name_of);
+        let env = pane_env(repo, worktree, setup);
         let space = self.spaces.entry(worktree.to_path_buf()).or_default();
         let name = format!("terminal {}", space.terms.len() + 1);
         match Terminal::spawn(ctx, worktree, name, env, &font, self.config.scrollback) {
-            Ok(t) => {
+            Ok(mut t) => {
+                t.custom_title = title.filter(|s| !s.trim().is_empty());
+                if let Some(cmd) = command.filter(|c| !c.trim().is_empty()) {
+                    t.type_when_ready(&cmd);
+                }
                 space.add(t);
                 self.focus_terminal = true;
             }
             Err(e) => self.toast(e),
+        }
+    }
+
+    /// What a worktree just created opens with: its setup, in a pane of its
+    /// own, then the repo's panes; a plain terminal when the repo says nothing.
+    fn open_initial_panes(&mut self, ctx: &egui::Context, worktree: &Path, repo: &Path) {
+        let setup = RepoSetup::load(repo);
+        let mut opened = false;
+        if !setup.setup.trim().is_empty() {
+            self.open_pane(ctx, worktree, repo, &setup, Some("preparar".into()), Some(setup.setup.clone()));
+            opened = true;
+        }
+        for p in setup.panes.clone() {
+            let title = if p.title.trim().is_empty() { None } else { Some(p.title.clone()) };
+            self.open_pane(ctx, worktree, repo, &setup, title, Some(p.command.clone()));
+            opened = true;
+        }
+        if !opened {
+            self.open_pane(ctx, worktree, repo, &setup, None, None);
+        }
+        // The focus on the first pane: the setup, while it runs.
+        if let Some(space) = self.spaces.get_mut(worktree) {
+            space.strip.focus_edge(false);
         }
     }
 
@@ -497,6 +540,14 @@ impl App {
             self.open_settings();
             return;
         }
+        if self.pressed(ctx, Action::OpenBrowser).is_some() {
+            if let Some(sel) = self.selected.clone() {
+                self.open_page(&sel);
+            }
+        }
+        if self.pressed(ctx, Action::ToggleSidebar).is_some() {
+            self.toggle_sidebar();
+        }
         if self.pressed(ctx, Action::RenamePane).is_some() {
             if let Some(t) = self.active_terminal() {
                 self.renaming = Some((t.id, t.custom_title.clone().unwrap_or_default()));
@@ -518,7 +569,7 @@ impl App {
         }
         if self.pressed(ctx, Action::NewWorktree).is_some() {
             if let Some(repo) = self.selected.as_ref().and_then(|s| self.repo_of(s)) {
-                self.dialog = Some(Dialog::NewWorktree { repo, branch: String::new(), error: None, busy: false });
+                self.dialog = Some(new_worktree_dialog(repo));
             }
         }
 
@@ -567,6 +618,94 @@ impl App {
 
     // ---------------------------------------------------------------- UI
 
+    /// Opens the worktree's page, giving it its port first if it needs one.
+    fn open_page(&mut self, worktree: &Path) {
+        let Some(repo) = self.repo_of(worktree) else { return };
+        let setup = RepoSetup::load(&repo);
+        if setup.url.trim().is_empty() {
+            self.toast("Este repo no tiene URL: ponla en «Configurar worktrees…»".into());
+            return;
+        }
+        let port = if setup.port { crate::worktree_setup::port_for(&repo, worktree) } else { None };
+        match crate::worktree_setup::url_for(&setup.url, port) {
+            Some(url) => {
+                if let Err(e) = crate::worktree_setup::open_url(&url) {
+                    self.toast(format!("No se pudo abrir {url}: {e}"));
+                }
+            }
+            None => self.toast("La URL usa $REFINER_PORT, pero el repo no da puertos a sus worktrees".into()),
+        }
+    }
+
+    fn toggle_sidebar(&mut self) {
+        self.config.sidebar_compact = !self.config.sidebar_compact;
+        if let Err(e) = self.config.save() {
+            self.toast(format!("No se pudo guardar config.toml: {e}"));
+        }
+        self.config_mtime = mtime(config::config_file());
+    }
+
+    /// The rail as a strip of icons: one per worktree, grouped by repo.
+    fn rail_compact(&mut self, ui: &mut egui::Ui) {
+        let theme = Theme::get();
+        let mut select: Option<PathBuf> = None;
+        let mut expand = false;
+        let mut settings = false;
+
+        egui::Panel::bottom("rail-compact-footer")
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin::symmetric(0, 8)))
+            .show(ui, |ui| {
+                let r = ui.max_rect();
+                ui.painter().hline(r.x_range(), r.top() - 8.0, Stroke::new(1.0, theme.border));
+                ui.vertical_centered(|ui| {
+                    settings = gear_button(ui, &format!("Ajustes ({})", self.shortcut_hint(Action::Settings))).clicked();
+                });
+            });
+
+        ui.add_space(8.0);
+        ui.vertical_centered(|ui| {
+            expand = icon_button(ui, "»", &format!("Expandir la barra ({})", self.shortcut_hint(Action::ToggleSidebar))).clicked();
+        });
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (i, repo) in self.repos.iter().enumerate() {
+                if i > 0 {
+                    let y = ui.cursor().min.y + 5.0;
+                    ui.painter().hline(egui::Rangef::new(ui.max_rect().left() + 14.0, ui.max_rect().right() - 14.0), y, Stroke::new(1.0, theme.border));
+                    ui.add_space(11.0);
+                }
+                for wt in &repo.worktrees {
+                    let selected = self.selected.as_ref() == Some(&wt.path);
+                    let unseen = self.worktree_has_unseen(&wt.path);
+                    let n = self.spaces.get(&wt.path).map(|s| s.terms.len()).unwrap_or(0);
+                    ui.vertical_centered(|ui| {
+                        let up = repo.pages.get(&wt.path).is_some_and(|(_, up)| *up);
+                        let r = worktree_icon(ui, wt, selected, unseen, n > 0, up);
+                        let mut tip = format!("{}  ·  {}", repo.name(), wt.label());
+                        if n > 0 {
+                            tip.push_str(&format!("\n{n} paneles"));
+                        }
+                        if r.on_hover_text(tip).clicked() {
+                            select = Some(wt.path.clone());
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+        });
+        if let Some(p) = select {
+            self.selected = Some(p);
+            self.focus_terminal = true;
+        }
+        if expand {
+            self.toggle_sidebar();
+        }
+        if settings {
+            self.open_settings();
+        }
+    }
+
     fn rail(&mut self, ui: &mut egui::Ui) {
         let theme = Theme::get();
         let ctx = ui.ctx().clone();
@@ -576,20 +715,47 @@ impl App {
         let mut new_term: Option<(PathBuf, PathBuf)> = None;
         let mut close_repo: Option<PathBuf> = None;
         let mut toggle: Option<PathBuf> = None;
+        let mut configure: Option<PathBuf> = None;
+        let mut open_page: Option<PathBuf> = None;
         let hint_new_wt = self.shortcut_hint(Action::NewWorktree);
 
         // The footer first, so the list below takes what is left above it.
         let mut settings = false;
         egui::Panel::bottom("rail-footer")
-            .frame(Frame::new().inner_margin(Margin::symmetric(6, 8)).stroke(Stroke::new(1.0, theme.border)))
+            .show_separator_line(false)
+            .frame(Frame::new().inner_margin(Margin::symmetric(6, 8)))
             .show(ui, |ui| {
+                // Only a line over it, not a box.
+                let r = ui.max_rect();
+                ui.painter().hline(r.x_range(), r.top() - 8.0, Stroke::new(1.0, theme.border));
                 settings = footer_button(ui, "Ajustes", &self.shortcut_hint(Action::Settings)).clicked();
             });
         if settings {
             self.open_settings();
         }
 
-        ui.add_space(10.0);
+        // The rail's own heading, with the button to add a repository.
+        let mut add_repo = false;
+        let mut compact = false;
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            ui.label(RichText::new("REPOSITORIOS").size(10.5).color(theme.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                if icon_button(ui, "«", &format!("Compactar la barra ({})", self.shortcut_hint(Action::ToggleSidebar))).clicked() {
+                    compact = true;
+                }
+                add_repo = icon_button(ui, "+", "Añadir repositorio").clicked();
+            });
+        });
+        ui.add_space(4.0);
+        if compact {
+            self.toggle_sidebar();
+        }
+        if add_repo {
+            self.dialog = Some(Dialog::AddRepo { input: String::new(), error: None });
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for repo in &self.repos {
                 // Repo header.
@@ -603,6 +769,9 @@ impl App {
                         if ui.button("Nuevo worktree…").clicked() {
                             new_wt = Some(repo.path.clone());
                         }
+                        if ui.button("Configurar worktrees…").clicked() {
+                            configure = Some(repo.path.clone());
+                        }
                         if ui.button("Quitar de la lista").clicked() {
                             close_repo = Some(repo.path.clone());
                         }
@@ -611,6 +780,9 @@ impl App {
                         ui.add_space(8.0);
                         if icon_button(ui, "+", &format!("Nuevo worktree ({})", hint_new_wt)).clicked() {
                             new_wt = Some(repo.path.clone());
+                        }
+                        if gear_button(ui, "Cómo se crean sus worktrees").clicked() {
+                            configure = Some(repo.path.clone());
                         }
                     });
                 });
@@ -629,7 +801,9 @@ impl App {
                     let selected = self.selected.as_ref() == Some(&wt.path);
                     let n_terms = self.spaces.get(&wt.path).map(|t| t.terms.len()).unwrap_or(0);
                     let unseen = self.worktree_has_unseen(&wt.path);
-                    let resp = worktree_row(ui, wt, selected, n_terms, unseen);
+                    let page = repo.pages.get(&wt.path);
+                    let up = page.is_some_and(|(_, up)| *up);
+                    let resp = worktree_row(ui, wt, selected, n_terms, unseen, up);
                     if resp.clicked() {
                         select = Some(wt.path.clone());
                     }
@@ -639,6 +813,12 @@ impl App {
                     resp.on_hover_text(wt.path.display().to_string()).context_menu(|ui| {
                         if ui.button("Nueva terminal").clicked() {
                             new_term = Some((wt.path.clone(), repo.path.clone()));
+                        }
+                        if let Some((url, up)) = page {
+                            let text = if *up { "Abrir en el navegador" } else { "Abrir en el navegador (no responde)" };
+                            if ui.button(text).on_hover_text(url.as_str()).clicked() {
+                                open_page = Some(wt.path.clone());
+                            }
                         }
                         if ui.button("Copiar ruta").clicked() {
                             ui.ctx().copy_text(wt.path.display().to_string());
@@ -653,14 +833,20 @@ impl App {
                 }
                 ui.add_space(12.0);
             }
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                if ui.add(egui::Button::new(RichText::new("+ Añadir repositorio").color(theme.muted)).frame(false)).clicked() {
-                    self.dialog = Some(Dialog::AddRepo { input: String::new(), error: None });
-                }
-            });
+            if self.repos.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("Añade uno con +").size(12.0).color(theme.muted));
+                });
+            }
         });
 
+        if let Some(wt) = open_page {
+            self.open_page(&wt);
+        }
+        if let Some(repo) = configure {
+            self.dialog = Some(Dialog::RepoSetup(Box::new(repo_dialog::State::open(repo))));
+        }
         if let Some(p) = toggle {
             if let Some(r) = self.repos.iter_mut().find(|r| r.path == p) {
                 r.collapsed = !r.collapsed;
@@ -675,7 +861,7 @@ impl App {
             self.open_terminal(&ctx, &wt, &repo);
         }
         if let Some(repo) = new_wt {
-            self.dialog = Some(Dialog::NewWorktree { repo, branch: String::new(), error: None, busy: false });
+            self.dialog = Some(new_worktree_dialog(repo));
         }
         if let Some((repo, path, label)) = remove {
             self.dialog = Some(Dialog::RemoveWorktree { repo, path, label, force: false, error: None, busy: false });
@@ -933,7 +1119,47 @@ impl App {
         }
     }
 
+    fn repo_setup(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::RepoSetup(mut st)) = self.dialog.take() else { return };
+        let theme = Theme::get();
+        let frame = Frame::new()
+            .fill(theme.panel)
+            .stroke(Stroke::new(1.0, theme.border))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin { left: 28, right: 14, top: 22, bottom: 18 });
+        let mut outcome = repo_dialog::Outcome::None;
+        let modal = egui::Modal::new(egui::Id::unique("repo-setup")).frame(frame).show(ctx, |ui| {
+            ui.set_width((ui.ctx().content_rect().width() - 120.0).clamp(560.0, 820.0));
+            outcome = repo_dialog::show(ui, &mut st);
+        });
+        let mut open = true;
+        match outcome {
+            repo_dialog::Outcome::Save => match st.setup.save(&st.repo) {
+                Ok(()) => {
+                    st.mark_saved();
+                    open = false;
+                }
+                Err(e) => st.error = Some(e),
+            },
+            repo_dialog::Outcome::Close => open = false,
+            repo_dialog::Outcome::None => {}
+        }
+        // Esc or a click outside closes it only with nothing to lose.
+        if modal.should_close() && !st.dirty() {
+            open = false;
+        }
+        if open {
+            self.dialog = Some(Dialog::RepoSetup(st));
+        } else {
+            self.focus_terminal = true;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if matches!(self.dialog, Some(Dialog::RepoSetup(_))) {
+            self.repo_setup(ctx);
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::Settings { .. })) {
             self.settings(ctx);
             return;
@@ -1014,7 +1240,7 @@ impl App {
                         }
                     });
                 }
-                Dialog::Settings { .. } => {}
+                Dialog::Settings { .. } | Dialog::RepoSetup(_) => {}
                 Dialog::AddRepo { input, error } => {
                     ui.label(RichText::new("Añadir repositorio").size(17.0).strong());
                     ui.add_space(6.0);
@@ -1047,9 +1273,19 @@ impl App {
                         }
                     });
                 }
-                Dialog::NewWorktree { repo, branch, error, busy } => {
-                    ui.label(RichText::new("Nuevo worktree").size(17.0).strong());
-                    ui.label(RichText::new("Rama nueva o existente; se crea desde la rama por defecto del remoto").color(theme.muted));
+                Dialog::NewWorktree { repo, branch, error, busy, setup } => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Nuevo worktree").size(17.0).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.link(RichText::new("Configurar…").size(12.0)).on_hover_text("Cómo se crean los worktrees de este repo").clicked() {
+                                let repo = repo.clone();
+                                action = Some(Box::new(move |app, _| {
+                                    app.dialog = Some(Dialog::RepoSetup(Box::new(repo_dialog::State::open(repo))));
+                                }));
+                            }
+                        });
+                    });
+                    ui.label(RichText::new("Una rama nueva o una que ya exista").color(theme.muted));
                     ui.add_space(6.0);
                     let r = ui.add_enabled(
                         !*busy,
@@ -1059,10 +1295,28 @@ impl App {
                         r.request_focus();
                     }
                     let b = branch.trim();
-                    if !b.is_empty() {
-                        let dest = git::worktree_path_for(repo, b);
-                        ui.label(RichText::new(format!("→ {}", dest.display())).color(theme.muted).size(11.0));
+                    ui.add_space(6.0);
+                    // What will happen, as the repo is set up.
+                    let dest = setup.path_for(repo, if b.is_empty() { "<rama>" } else { b });
+                    let base = if setup.base.is_empty() { "la principal del remoto".to_owned() } else { setup.base.clone() };
+                    let mut lines = vec![("En", dest.display().to_string()), ("Desde", base)];
+                    if !setup.include.is_empty() {
+                        lines.push(("Copia", setup.include.join(", ")));
                     }
+                    if !setup.setup.trim().is_empty() {
+                        lines.push(("Prepara", setup.setup.lines().next().unwrap_or_default().to_owned()));
+                    }
+                    let panes: Vec<String> = setup.panes.iter().map(|p| if p.title.trim().is_empty() { p.command.clone() } else { p.title.clone() }).filter(|s| !s.is_empty()).collect();
+                    if !panes.is_empty() {
+                        lines.push(("Abre", panes.join(", ")));
+                    }
+                    egui::Grid::new("new-wt-summary").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                        for (k, v) in lines {
+                            ui.label(RichText::new(k).size(11.5).color(theme.muted));
+                            ui.label(RichText::new(v).size(11.5).monospace().color(theme.fg.gamma_multiply(0.85)));
+                            ui.end_row();
+                        }
+                    });
                     if let Some(e) = error {
                         ui.label(RichText::new(e.as_str()).color(theme.danger));
                     }
@@ -1076,9 +1330,13 @@ impl App {
                         if ui.add_enabled(!*busy && !b.is_empty(), egui::Button::new(label)).clicked() || (submit && !b.is_empty() && !*busy) {
                             *busy = true;
                             *error = None;
-                            let (repo, branch, tx, ctx) = (repo.clone(), b.to_owned(), self.jobs_tx.clone(), ctx.clone());
+                            let (repo, branch, tx, ctx, setup) = (repo.clone(), b.to_owned(), self.jobs_tx.clone(), ctx.clone(), (**setup).clone());
                             std::thread::spawn(move || {
-                                let r = git::add_worktree(&repo, &branch);
+                                let path = setup.path_for(&repo, &branch);
+                                let r = git::add_worktree(&repo, &branch, &path, &setup.base).map(|()| {
+                                    crate::worktree_setup::copy_included(&repo, &path, &setup.include);
+                                    path
+                                });
                                 let _ = tx.send(Job::Created(repo, r));
                                 ctx.request_repaint();
                             });
@@ -1109,7 +1367,16 @@ impl App {
                                 // Windows, block the removal).
                                 app.spaces.remove(&path);
                                 std::thread::spawn(move || {
+                                    // The repo's archive script, before the folder goes.
+                                    let setup = RepoSetup::load(&repo);
+                                    if !setup.archive.trim().is_empty() {
+                                        let env: Vec<(String, String)> = pane_env(&repo, &path, &setup).into_iter().collect();
+                                        let _ = crate::worktree_setup::run_script(&setup.archive, &path, &env);
+                                    }
                                     let r = git::remove_worktree(&repo, &path, force);
+                                    if r.is_ok() {
+                                        crate::worktree_setup::release_port(&repo, &path);
+                                    }
                                     let _ = tx.send(Job::Removed(repo, path, r));
                                     ctx2.request_repaint();
                                 });
@@ -1154,12 +1421,19 @@ impl eframe::App for App {
 
         self.shortcuts(&ctx);
 
-        egui::Panel::left("rail")
-            .resizable(true)
-            .default_size(250.0)
-            .size_range(180.0..=480.0)
-            .frame(Frame::new().fill(theme.panel).stroke(Stroke::new(1.0, theme.border)))
-            .show(ui, |ui| self.rail(ui));
+        // Its own id when compact, so the wide one keeps the width it had.
+        let compact = self.config.sidebar_compact;
+        let panel = if compact {
+            egui::Panel::left("rail-compact").resizable(false).exact_size(RAIL_COMPACT)
+        } else {
+            egui::Panel::left("rail").resizable(true).default_size(250.0).size_range(180.0..=480.0)
+        };
+        panel.show_separator_line(false).frame(Frame::new().fill(theme.panel)).show(ui, |ui| {
+            // A line on its right edge only, where it meets the panes.
+            let r = ui.max_rect();
+            ui.painter().vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, theme.border));
+            if compact { self.rail_compact(ui) } else { self.rail(ui) }
+        });
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1186,7 +1460,7 @@ impl eframe::App for App {
 
 // ---------------------------------------------------------------- widgets
 
-fn worktree_row(ui: &mut egui::Ui, wt: &Worktree, selected: bool, n_terms: usize, unseen: bool) -> egui::Response {
+fn worktree_row(ui: &mut egui::Ui, wt: &Worktree, selected: bool, n_terms: usize, unseen: bool, server_up: bool) -> egui::Response {
     let theme = Theme::get();
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
@@ -1237,6 +1511,13 @@ fn worktree_row(ui: &mut egui::Ui, wt: &Worktree, selected: bool, n_terms: usize
         rx = g.left() - 6.0;
         p.text(egui::pos2(rx, rect.center().y), egui::Align2::RIGHT_CENTER, "▣", FontId::proportional(11.0), theme.muted);
         rx -= 16.0;
+    }
+    if server_up {
+        // Its server answers: a small green globe-ish ring.
+        let c = egui::pos2(rx, rect.center().y);
+        p.circle_stroke(c, 4.5, Stroke::new(1.5, theme.ansi[2]));
+        p.circle_filled(c, 1.8, theme.ansi[2]);
+        rx -= 14.0;
     }
     if unseen && !selected {
         p.circle_filled(egui::pos2(rx, rect.center().y), 3.5, theme.accent);
@@ -1355,12 +1636,16 @@ fn repo_header(ui: &mut egui::Ui, name: &str, collapsed: bool) -> egui::Response
 /// A gear, drawn rather than taken from a font, where it would come as a
 /// colour emoji.
 fn paint_gear(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    paint_gear_sized(p, c, color, 1.0);
+}
+
+fn paint_gear_sized(p: &egui::Painter, c: egui::Pos2, color: Color32, k: f32) {
     for i in 0..8 {
         let a = i as f32 * std::f32::consts::TAU / 8.0;
         let d = Vec2::new(a.cos(), a.sin());
-        p.line_segment([c + d * 4.5, c + d * 7.0], Stroke::new(2.2, color));
+        p.line_segment([c + d * 4.5 * k, c + d * 7.0 * k], Stroke::new(2.2 * k, color));
     }
-    p.circle_stroke(c, 4.6, Stroke::new(1.6, color));
+    p.circle_stroke(c, 4.6 * k, Stroke::new(1.6 * k, color));
 }
 
 /// A full-width row at the foot of the rail: a gear, a label, its shortcut.
@@ -1376,6 +1661,102 @@ fn footer_button(ui: &mut egui::Ui, label: &str, shortcut: &str) -> egui::Respon
     p.text(egui::pos2(rect.left() + 34.0, rect.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.0), color);
     p.text(egui::pos2(rect.right() - 10.0, rect.center().y), egui::Align2::RIGHT_CENTER, shortcut, FontId::proportional(10.5), theme.muted);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Each worktree's page, as the repo's URL with its port, and whether a
+/// server answers there. Run off the UI thread: it knocks on local ports.
+fn pages_of(repo: &Path, list: &[Worktree]) -> HashMap<PathBuf, (String, bool)> {
+    let setup = RepoSetup::load(repo);
+    if setup.url.trim().is_empty() {
+        return HashMap::new();
+    }
+    list.iter()
+        .filter_map(|w| {
+            let port = crate::worktree_setup::held_port(repo, &w.path);
+            let url = crate::worktree_setup::url_for(&setup.url, port)?;
+            let up = crate::worktree_setup::local_addr(&url)
+                .is_some_and(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(150)).is_ok());
+            Some((w.path.clone(), (url, up)))
+        })
+        .collect()
+}
+
+fn new_worktree_dialog(repo: PathBuf) -> Dialog {
+    let setup = Box::new(RepoSetup::load(&repo));
+    Dialog::NewWorktree { repo, branch: String::new(), error: None, busy: false, setup }
+}
+
+/// What every pane of a worktree finds in its environment.
+fn pane_env(repo: &Path, worktree: &Path, setup: &RepoSetup) -> HashMap<String, String> {
+    let mut env = HashMap::new();
+    env.insert("TERM_PROGRAM".into(), "refiner-desktop".into());
+    env.insert("REFINER_ROOT_PATH".into(), repo.to_string_lossy().into_owned());
+    env.insert("REFINER_WORKTREE_PATH".into(), worktree.to_string_lossy().into_owned());
+    let name = worktree.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    env.insert("REFINER_WORKTREE_NAME".into(), name);
+    if setup.port {
+        if let Some(port) = crate::worktree_setup::port_for(repo, worktree) {
+            env.insert("REFINER_PORT".into(), port.to_string());
+        }
+    }
+    env
+}
+
+/// Two letters for a worktree: the initials of its branch's last part
+/// (`feat/nueva-tarea` → NT), or its first two letters (`master` → MA).
+fn initials(label: &str) -> String {
+    let last = label.rsplit('/').next().unwrap_or(label);
+    let words: Vec<&str> = last.split(['-', '_', ' ', '.']).filter(|w| !w.is_empty()).collect();
+    let s: String = if words.len() >= 2 {
+        words.iter().take(2).filter_map(|w| w.chars().next()).collect()
+    } else {
+        last.chars().take(2).collect()
+    };
+    s.to_uppercase()
+}
+
+/// A worktree in the compact rail: its initials in a square, filled when
+/// selected, a dot when one of its panes printed while you were elsewhere.
+fn worktree_icon(ui: &mut egui::Ui, wt: &Worktree, selected: bool, unseen: bool, has_panes: bool, server_up: bool) -> egui::Response {
+    let theme = Theme::get();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let p = ui.painter();
+    let fill = if selected {
+        theme.panel_active
+    } else if resp.hovered() {
+        theme.panel_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    p.rect_filled(rect, CornerRadius::same(4), fill);
+    if !selected {
+        p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, theme.border), egui::StrokeKind::Inside);
+    }
+    let color = if selected { theme.fg } else if has_panes { theme.fg.gamma_multiply(0.85) } else { theme.muted };
+    p.text(rect.center(), egui::Align2::CENTER_CENTER, initials(&wt.label()), FontId::proportional(12.5), color);
+    if wt.is_main {
+        // The main worktree: a short bar under its letters.
+        p.hline(egui::Rangef::new(rect.center().x - 5.0, rect.center().x + 5.0), rect.bottom() - 6.0, Stroke::new(1.5, theme.muted));
+    }
+    if unseen && !selected {
+        p.circle_filled(rect.right_top() + Vec2::new(-5.0, 5.0), 3.5, theme.accent);
+    }
+    if server_up {
+        p.circle_filled(rect.right_bottom() + Vec2::new(-5.0, -5.0), 3.0, theme.ansi[2]);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A small gear button, drawn.
+fn gear_button(ui: &mut egui::Ui, hint: &str) -> egui::Response {
+    let theme = Theme::get();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(3), theme.panel_active);
+    }
+    let c = if resp.hovered() { theme.fg } else { theme.muted };
+    paint_gear_sized(ui.painter(), rect.center(), c, 0.72);
+    resp.on_hover_text(hint)
 }
 
 fn icon_button(ui: &mut egui::Ui, icon: &str, hint: &str) -> egui::Response {
