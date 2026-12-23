@@ -1003,7 +1003,7 @@ impl App {
             let editing = renaming.as_ref().is_some_and(|(r, _)| r == id);
             let edit_text = renaming.as_mut().filter(|(r, _)| r == id).map(|(_, text)| text);
             if let Some(b) = space.browsers.iter_mut().find(|b| b.id == *id) {
-                if b.show(ui, body.shrink(1.0), take_focus && is_focused && !editing) {
+                if b.show(ui, body.shrink(2.0), take_focus && is_focused && !editing) {
                     now_focused = Some(*id);
                 }
                 match pane_header(ui, header, &PaneInfo::of_browser(b), is_focused, edit_text) {
@@ -1022,7 +1022,7 @@ impl App {
                 }
             } else {
                 let Some(t) = space.terms.iter_mut().find(|t| t.id == *id) else { continue };
-                if t.show(ui, body.shrink(1.0), &font, take_focus && is_focused && !editing) {
+                if t.show(ui, body.shrink(2.0), &font, take_focus && is_focused && !editing) {
                     now_focused = Some(*id);
                 }
                 match pane_header(ui, header, &PaneInfo::of_terminal(t), is_focused, edit_text) {
@@ -1038,7 +1038,7 @@ impl App {
             }
             // The focused column's border, as niri's focus ring.
             let color = if is_focused { theme.accent } else { theme.border };
-            ui.painter().rect_stroke(*rect, CornerRadius::same(4), Stroke::new(1.0, color), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(*rect, CornerRadius::same(4), Stroke::new(2.0, color), egui::StrokeKind::Inside);
         }
         if rename_done {
             *renaming = None;
