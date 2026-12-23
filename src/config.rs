@@ -307,7 +307,7 @@ impl Action {
             Action::FontReset => "Letra al tamaño por defecto",
             Action::Settings => "Ajustes",
             Action::ToggleSidebar => "Barra lateral compacta",
-            Action::OpenBrowser => "Abrir la página del worktree",
+            Action::OpenBrowser => "Navegador con la página del worktree",
         }
     }
 

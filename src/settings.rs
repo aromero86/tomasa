@@ -268,6 +268,7 @@ pub fn panes(ui: &mut egui::Ui, cfg: &mut Config) {
         ui.add(egui::DragValue::new(&mut cfg.scrollback).range(100..=100_000).speed(100.0).suffix(" líneas"));
         ui.label(RichText::new("por terminal, para las que abras a partir de ahora").size(12.0).color(theme.muted));
     });
+
     ui.add_space(12.0);
 }
 

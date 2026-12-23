@@ -11,9 +11,13 @@ toml = "0.9"
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
 toml_edit = "0.25.22"
 serde_json = "1.0.157"
+# Browser panes: Chromium (CEF) rendered off screen into egui. CEF itself
+# is downloaded at run time, the first time a page is opened.
+egui_webview = { version = "0.3", default-features = false, features = ["cef", "cef-download"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
 
 [profile.release]
 opt-level = 3

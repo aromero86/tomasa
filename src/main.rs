@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod browser;
 mod config;
 mod fonts;
 mod git;
@@ -16,6 +17,12 @@ mod strip;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    // First of all: Chromium runs its helper processes (renderer, GPU…) from
+    // this same executable, and in one of those this hands the process over
+    // to CEF and never returns. In the app it only gets ready: CEF starts
+    // with the first page.
+    let _runtime = egui_webview::Runtime::new();
+
     // TERM and COLORTERM for every shell we start.
     alacritty_terminal::tty::setup_env();
 

@@ -40,7 +40,7 @@ cualquier programa (claude, nvim…); y como las terminales no distinguen
 | `Mod+Inicio` / `Mod+Fin` | Foco al primer / último panel |
 | `Mod2+←→` | Mover la columna por la tira |
 | `Mod+E` | Renombrar el panel |
-| `Mod+O` | Abrir la página del worktree |
+| `Mod+O` | Navegador con la página del worktree |
 | `Mod+B` | Barra lateral compacta |
 | `Mod+R` | Ancho siguiente: ⅓ → ½ → ⅔ → completo |
 | `Mod+-` / `Mod++` | Estrechar / ensanchar un 10 % (o arrastra el borde derecho) |
@@ -68,12 +68,28 @@ lateral (o «Configurar…» en el diálogo de worktree nuevo) abre una ventana 
 - **Antes de borrarlo:** p. ej. `docker compose down`;
 - **Un puerto propio** para cada worktree, en `$REFINER_PORT`;
 - **La URL** de cada worktree (`http://localhost:$REFINER_PORT`): la barra lateral
-  marca los que tienen el servidor en marcha, y `Mod+O` la abre (en Omarchy, como
-  web app).
+  marca los que tienen el servidor en marcha, y `Mod+O` la abre en un panel
+  navegador (ver abajo).
 
 Se guarda en el repo, en `refiner.toml` (`[worktree]`) y `.worktreeinclude`, los
 mismos archivos que lee [refiner](../refiner), así que lo comparte el equipo y
 funciona igual en las dos apps; los puertos también se reparten en común.
+
+## Paneles navegador
+
+`Mod+O` abre la página del worktree en un panel, como una columna más: se mueve,
+se ensancha y se cierra igual que las terminales. Su cabecera tiene atrás y
+recargar, y con doble clic (o `Mod+E`) se escribe otra dirección (`3000` es
+`http://localhost:3000`). Sin URL en el repo, abre una página en blanco con la
+dirección por escribir. Los atajos de la app funcionan también con el foco en la
+página.
+
+La página la dibuja Chromium (CEF) fuera de pantalla y la app la pinta en el
+panel como una imagen más, así que funciona igual en Wayland, X11, macOS y
+Windows, y los diálogos se ven por encima. Chromium no viene con la app: la
+primera vez que abres una página, el panel ofrece descargarlo (unos cientos de
+MB, a `~/.cache/egui_webview/cef`). Sin páginas abiertas no gasta nada; con una,
+unos 400 MB entre todos sus procesos.
 
 ## Ajustes, atajos y temas
 

@@ -12,6 +12,7 @@ use eframe::egui::{
     Rect, RichText, Sense, Stroke, Vec2,
 };
 
+use crate::browser::Browser;
 use crate::config::{self, Action, Binding, Config};
 use crate::fonts::MONO_BOLD;
 use crate::git::{self, Worktree};
@@ -50,6 +51,7 @@ impl Repo {
 #[derive(Default)]
 struct Workspace {
     terms: Vec<Terminal>,
+    browsers: Vec<Browser>,
     strip: Strip,
 }
 
@@ -67,14 +69,35 @@ impl Workspace {
         self.terms.push(t);
     }
 
+    fn add_browser(&mut self, b: Browser) {
+        self.strip.insert(b.id);
+        self.browsers.push(b);
+    }
+
+    fn browser(&self, id: u64) -> Option<&Browser> {
+        self.browsers.iter().find(|b| b.id == id)
+    }
+
     fn remove(&mut self, id: u64) {
         self.terms.retain(|t| t.id != id);
+        self.browsers.retain(|b| b.id != id);
         self.strip.remove(id);
     }
 
-    /// Panes in the order of their columns.
-    fn ordered(&self) -> impl Iterator<Item = &Terminal> {
-        self.strip.columns.iter().filter_map(|c| self.get(c.id))
+    fn len(&self) -> usize {
+        self.strip.columns.len()
+    }
+
+    /// Each pane's id and title, in the order of their columns.
+    fn titles(&self) -> Vec<(u64, String)> {
+        self.strip
+            .columns
+            .iter()
+            .filter_map(|c| match self.get(c.id) {
+                Some(t) => Some((c.id, t.display_title())),
+                None => self.browser(c.id).map(|b| (c.id, format!("🌐 {}", b.display_title()))),
+            })
+            .collect()
     }
 }
 
@@ -124,8 +147,10 @@ pub struct App {
     jobs_rx: Receiver<Job>,
     last_refresh: Instant,
     focus_terminal: bool,
-    /// The pane whose title is being edited, and the text so far.
+    /// The pane whose title is being edited, and the text so far (for a
+    /// browser, its address).
     renaming: Option<(u64, String)>,
+    /// A short message at the bottom, and when it appeared.
     toast: Option<(String, Instant)>,
 }
 
@@ -311,7 +336,7 @@ impl App {
         let font = self.term_font(ctx);
         let env = pane_env(repo, worktree, setup);
         let space = self.spaces.entry(worktree.to_path_buf()).or_default();
-        let name = format!("terminal {}", space.terms.len() + 1);
+        let name = format!("terminal {}", space.len() + 1);
         match Terminal::spawn(ctx, worktree, name, env, &font, self.config.scrollback) {
             Ok(mut t) => {
                 t.custom_title = title.filter(|s| !s.trim().is_empty());
@@ -406,13 +431,13 @@ impl App {
         for repo in &self.repos {
             for wt in &repo.worktrees {
                 let detail = format!("{} · {}", repo.name(), wt.dir_name());
-                match self.spaces.get(&wt.path).filter(|s| !s.terms.is_empty()) {
+                match self.spaces.get(&wt.path).filter(|s| s.len() > 0) {
                     Some(space) => {
-                        for t in space.ordered() {
+                        for (id, title) in space.titles() {
                             out.push(Pick {
                                 worktree: wt.path.clone(),
-                                pane: Some(t.id),
-                                label: format!("{}  ›  {}", wt.label(), t.display_title()),
+                                pane: Some(id),
+                                label: format!("{}  ›  {}", wt.label(), title),
                                 detail: detail.clone(),
                             });
                         }
@@ -541,9 +566,7 @@ impl App {
             return;
         }
         if self.pressed(ctx, Action::OpenBrowser).is_some() {
-            if let Some(sel) = self.selected.clone() {
-                self.open_page(&sel);
-            }
+            self.open_browser_here();
         }
         if self.pressed(ctx, Action::ToggleSidebar).is_some() {
             self.toggle_sidebar();
@@ -551,6 +574,8 @@ impl App {
         if self.pressed(ctx, Action::RenamePane).is_some() {
             if let Some(t) = self.active_terminal() {
                 self.renaming = Some((t.id, t.custom_title.clone().unwrap_or_default()));
+            } else if let Some(b) = self.active_browser() {
+                self.renaming = Some((b.id, b.current_url()));
             }
         }
 
@@ -607,6 +632,11 @@ impl App {
         self.dialog = Some(Dialog::Settings { tab: settings::Tab::Look, recording: None });
     }
 
+    fn active_browser(&self) -> Option<&Browser> {
+        let space = self.spaces.get(self.selected.as_ref()?)?;
+        space.browser(space.focused()?)
+    }
+
     fn active_terminal(&self) -> Option<&Terminal> {
         let space = self.spaces.get(self.selected.as_ref()?)?;
         space.get(space.focused()?)
@@ -620,21 +650,44 @@ impl App {
 
     /// Opens the worktree's page, giving it its port first if it needs one.
     fn open_page(&mut self, worktree: &Path) {
-        let Some(repo) = self.repo_of(worktree) else { return };
+        if let Some(url) = self.page_url(worktree, true) {
+            if let Err(e) = crate::worktree_setup::open_url(&url) {
+                self.toast(format!("No se pudo abrir {url}: {e}"));
+            }
+        }
+    }
+
+    /// The worktree's page, giving it its port first if it needs one.
+    /// `complain` says why there is none.
+    fn page_url(&mut self, worktree: &Path, complain: bool) -> Option<String> {
+        let repo = self.repo_of(worktree)?;
         let setup = RepoSetup::load(&repo);
         if setup.url.trim().is_empty() {
-            self.toast("Este repo no tiene URL: ponla en «Configurar worktrees…»".into());
-            return;
+            if complain {
+                self.toast("Este repo no tiene URL: ponla en «Configurar worktrees…»".into());
+            }
+            return None;
         }
         let port = if setup.port { crate::worktree_setup::port_for(&repo, worktree) } else { None };
-        match crate::worktree_setup::url_for(&setup.url, port) {
-            Some(url) => {
-                if let Err(e) = crate::worktree_setup::open_url(&url) {
-                    self.toast(format!("No se pudo abrir {url}: {e}"));
-                }
-            }
-            None => self.toast("La URL usa $REFINER_PORT, pero el repo no da puertos a sus worktrees".into()),
+        let url = crate::worktree_setup::url_for(&setup.url, port);
+        if url.is_none() && complain {
+            self.toast("La URL usa $REFINER_PORT, pero el repo no da puertos a sus worktrees".into());
         }
+        url
+    }
+
+    /// A browser pane in the selected worktree, on its page; with no page,
+    /// on a blank one with the address being typed.
+    fn open_browser_here(&mut self) {
+        let Some(sel) = self.selected.clone() else { return };
+        let url = self.page_url(&sel, false);
+        let id = crate::term::next_id();
+        let b = Browser::new(id, url.clone().unwrap_or_else(|| "about:blank".into()));
+        self.spaces.entry(sel).or_default().add_browser(b);
+        if url.is_none() {
+            self.renaming = Some((id, String::new()));
+        }
+        self.focus_terminal = true;
     }
 
     fn toggle_sidebar(&mut self) {
@@ -678,7 +731,7 @@ impl App {
                 for wt in &repo.worktrees {
                     let selected = self.selected.as_ref() == Some(&wt.path);
                     let unseen = self.worktree_has_unseen(&wt.path);
-                    let n = self.spaces.get(&wt.path).map(|s| s.terms.len()).unwrap_or(0);
+                    let n = self.spaces.get(&wt.path).map(|s| s.len()).unwrap_or(0);
                     ui.vertical_centered(|ui| {
                         let up = repo.pages.get(&wt.path).is_some_and(|(_, up)| *up);
                         let r = worktree_icon(ui, wt, selected, unseen, n > 0, up);
@@ -716,7 +769,7 @@ impl App {
         let mut close_repo: Option<PathBuf> = None;
         let mut toggle: Option<PathBuf> = None;
         let mut configure: Option<PathBuf> = None;
-        let mut open_page: Option<PathBuf> = None;
+        let mut open_page: Option<(PathBuf, bool)> = None;
         let hint_new_wt = self.shortcut_hint(Action::NewWorktree);
 
         // The footer first, so the list below takes what is left above it.
@@ -799,7 +852,7 @@ impl App {
                 }
                 for wt in &repo.worktrees {
                     let selected = self.selected.as_ref() == Some(&wt.path);
-                    let n_terms = self.spaces.get(&wt.path).map(|t| t.terms.len()).unwrap_or(0);
+                    let n_terms = self.spaces.get(&wt.path).map(|t| t.len()).unwrap_or(0);
                     let unseen = self.worktree_has_unseen(&wt.path);
                     let page = repo.pages.get(&wt.path);
                     let up = page.is_some_and(|(_, up)| *up);
@@ -815,9 +868,12 @@ impl App {
                             new_term = Some((wt.path.clone(), repo.path.clone()));
                         }
                         if let Some((url, up)) = page {
-                            let text = if *up { "Abrir en el navegador" } else { "Abrir en el navegador (no responde)" };
-                            if ui.button(text).on_hover_text(url.as_str()).clicked() {
-                                open_page = Some(wt.path.clone());
+                            let off = if *up { "" } else { "  (no responde)" };
+                            if ui.button(format!("Abrir la página en un panel{off}")).on_hover_text(url.as_str()).clicked() {
+                                open_page = Some((wt.path.clone(), true));
+                            }
+                            if ui.button(format!("Abrir la página fuera{off}")).on_hover_text(url.as_str()).clicked() {
+                                open_page = Some((wt.path.clone(), false));
                             }
                         }
                         if ui.button("Copiar ruta").clicked() {
@@ -841,8 +897,13 @@ impl App {
             }
         });
 
-        if let Some(wt) = open_page {
-            self.open_page(&wt);
+        if let Some((wt, inside)) = open_page {
+            if inside {
+                self.selected = Some(wt);
+                self.open_browser_here();
+            } else {
+                self.open_page(&wt);
+            }
         }
         if let Some(repo) = configure {
             self.dialog = Some(Dialog::RepoSetup(Box::new(repo_dialog::State::open(repo))));
@@ -891,10 +952,10 @@ impl App {
 
         let gap = self.config.gap;
         let take_focus = std::mem::take(&mut self.focus_terminal) && self.dialog.is_none();
-        let has_terms = self.spaces.get(&sel).is_some_and(|t| !t.terms.is_empty());
+        let has_terms = self.spaces.get(&sel).is_some_and(|t| t.len() > 0);
         if !has_terms {
             // Nothing is on screen: every terminal is somewhere else.
-            for space in self.spaces.values() {
+            for space in self.spaces.values_mut() {
                 for t in &space.terms {
                     t.set_visible(false);
                 }
@@ -920,35 +981,59 @@ impl App {
         // What is (even partly) on screen is painted and told so; the rest only
         // flags new output.
         let on_screen: Vec<u64> = tiles.iter().filter(|(_, r)| r.intersects(area)).map(|(id, _)| *id).collect();
-        for (path, sp) in &self.spaces {
+        for (path, sp) in &mut self.spaces {
             for t in &sp.terms {
                 t.set_visible(path == &sel && on_screen.contains(&t.id));
             }
         }
-        let space = self.spaces.get_mut(&sel).unwrap();
 
         ui.shrink_clip_rect(area);
         let mut now_focused = None;
         let mut close: Option<u64> = None;
         let renaming = &mut self.renaming;
         let mut rename_done = false;
-        for (id, rect) in tiles.iter().filter(|(id, _)| on_screen.contains(id)) {
+        let space = self.spaces.get_mut(&sel).unwrap();
+        for (id, rect) in tiles.iter() {
+            if !on_screen.contains(id) {
+                continue;
+            }
             let is_focused = space.focused() == Some(*id);
-            let Some(t) = space.terms.iter_mut().find(|t| t.id == *id) else { continue };
             let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), HEADER));
             let body = Rect::from_min_max(egui::pos2(rect.left(), header.bottom()), rect.max);
             let editing = renaming.as_ref().is_some_and(|(r, _)| r == id);
-            if t.show(ui, body.shrink(1.0), &font, take_focus && is_focused && !editing) {
-                now_focused = Some(*id);
-            }
-            match pane_header(ui, header, t, is_focused, renaming.as_mut().filter(|(r, _)| r == id).map(|(_, text)| text)) {
-                HeaderAction::None => {}
-                HeaderAction::Focus => now_focused = Some(*id),
-                HeaderAction::Close => close = Some(*id),
-                HeaderAction::Rename => *renaming = Some((*id, t.custom_title.clone().unwrap_or_default())),
-                HeaderAction::Renamed(title) => {
-                    t.custom_title = title;
-                    rename_done = true;
+            let edit_text = renaming.as_mut().filter(|(r, _)| r == id).map(|(_, text)| text);
+            if let Some(b) = space.browsers.iter_mut().find(|b| b.id == *id) {
+                if b.show(ui, body.shrink(1.0), take_focus && is_focused && !editing) {
+                    now_focused = Some(*id);
+                }
+                match pane_header(ui, header, &PaneInfo::of_browser(b), is_focused, edit_text) {
+                    HeaderAction::None => {}
+                    HeaderAction::Focus => now_focused = Some(*id),
+                    HeaderAction::Close => close = Some(*id),
+                    HeaderAction::Rename => *renaming = Some((*id, b.current_url())),
+                    HeaderAction::Reload => b.reload(),
+                    HeaderAction::Back => b.back(),
+                    HeaderAction::Renamed(url) => {
+                        if let Some(url) = url {
+                            b.load(with_scheme(&url));
+                        }
+                        rename_done = true;
+                    }
+                }
+            } else {
+                let Some(t) = space.terms.iter_mut().find(|t| t.id == *id) else { continue };
+                if t.show(ui, body.shrink(1.0), &font, take_focus && is_focused && !editing) {
+                    now_focused = Some(*id);
+                }
+                match pane_header(ui, header, &PaneInfo::of_terminal(t), is_focused, edit_text) {
+                    HeaderAction::None | HeaderAction::Reload | HeaderAction::Back => {}
+                    HeaderAction::Focus => now_focused = Some(*id),
+                    HeaderAction::Close => close = Some(*id),
+                    HeaderAction::Rename => *renaming = Some((*id, t.custom_title.clone().unwrap_or_default())),
+                    HeaderAction::Renamed(title) => {
+                        t.custom_title = title;
+                        rename_done = true;
+                    }
                 }
             }
             // The focused column's border, as niri's focus ring.
@@ -1400,6 +1485,15 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// After the pass, the pages learn where they went.
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        for space in self.spaces.values_mut() {
+            for b in &mut space.browsers {
+                b.place(ctx, output);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let theme = Theme::get();
@@ -1420,7 +1514,6 @@ impl eframe::App for App {
         }
 
         self.shortcuts(&ctx);
-
         // Its own id when compact, so the wide one keeps the width it had.
         let compact = self.config.sidebar_compact;
         let panel = if compact {
@@ -1531,13 +1624,55 @@ enum HeaderAction {
     Focus,
     Close,
     Rename,
+    Reload,
+    Back,
     /// The title typed in: `None` to go back to the program's.
     Renamed(Option<String>),
 }
 
 /// The strip over a pane: its title (double-click to rename) and a close
 /// button. `editing` holds the text while it is being renamed.
-fn pane_header(ui: &mut egui::Ui, rect: Rect, t: &Terminal, focused: bool, editing: Option<&mut String>) -> HeaderAction {
+/// What a pane's header shows, whatever the pane is.
+struct PaneInfo {
+    id: u64,
+    title: String,
+    /// The title it would have without the one typed in (the hint while
+    /// renaming), and the whole of it for the tooltip.
+    own_title: String,
+    full_title: Option<String>,
+    custom: Option<String>,
+    unseen: bool,
+    /// A browser: back and reload buttons, and the address is what is edited.
+    browser: bool,
+}
+
+impl PaneInfo {
+    fn of_terminal(t: &Terminal) -> PaneInfo {
+        PaneInfo {
+            id: t.id,
+            title: t.display_title(),
+            own_title: t.title(),
+            full_title: t.full_title(),
+            custom: t.custom_title.clone(),
+            unseen: t.unseen(),
+            browser: false,
+        }
+    }
+
+    fn of_browser(b: &Browser) -> PaneInfo {
+        PaneInfo {
+            id: b.id,
+            title: b.display_title(),
+            own_title: "dirección (localhost:3000, ejemplo.com…)".into(),
+            full_title: Some(b.current_url()),
+            custom: None,
+            unseen: false,
+            browser: true,
+        }
+    }
+}
+
+fn pane_header(ui: &mut egui::Ui, rect: Rect, t: &PaneInfo, focused: bool, editing: Option<&mut String>) -> HeaderAction {
     let theme = Theme::get();
     let p = ui.painter().clone();
     let fill = if focused { theme.panel_active } else { theme.panel };
@@ -1554,7 +1689,7 @@ fn pane_header(ui: &mut egui::Ui, rect: Rect, t: &Terminal, focused: bool, editi
         let edit = egui::TextEdit::singleline(text)
             .font(FontId::proportional(12.5))
             .text_color(theme.fg)
-            .hint_text(t.title())
+            .hint_text(t.own_title.as_str())
             .frame(egui::Frame::NONE)
             .margin(Margin::ZERO)
             .align(egui::Align2::LEFT_CENTER)
@@ -1567,7 +1702,9 @@ fn pane_header(ui: &mut egui::Ui, rect: Rect, t: &Terminal, focused: bool, editi
             let escaped = ui.input(|i| i.key_pressed(Key::Escape));
             let value = text.trim().to_owned();
             return if escaped {
-                HeaderAction::Renamed(t.custom_title.clone())
+                if t.browser { HeaderAction::Renamed(None) } else { HeaderAction::Renamed(t.custom.clone()) }
+            } else if t.browser && value.is_empty() {
+                HeaderAction::Renamed(None)
             } else {
                 HeaderAction::Renamed((!value.is_empty()).then_some(value))
             };
@@ -1576,29 +1713,55 @@ fn pane_header(ui: &mut egui::Ui, rect: Rect, t: &Terminal, focused: bool, editi
     }
 
     let resp = ui.interact(rect, egui::Id::unique(("pane-header", t.id)), Sense::click());
-    let over_close = resp.hovered() && ui.input(|i| i.pointer.hover_pos()).is_some_and(|q| close_rect.contains(q));
+    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|_| resp.hovered());
+    let over = |r: Rect| hover.is_some_and(|q| r.contains(q));
+    let over_close = over(close_rect);
+    // A browser's back and reload, left of the close button.
+    let reload_rect = close_rect.translate(Vec2::new(-22.0, 0.0));
+    let back_rect = reload_rect.translate(Vec2::new(-22.0, 0.0));
+    let text_right = if t.browser { back_rect.left() - 6.0 } else { text_rect.right() };
     let mut x = text_rect.left();
-    if t.unseen() && !focused {
+    if t.browser {
+        globe(&p, egui::pos2(x + 5.0, rect.center().y), if focused { theme.accent } else { theme.muted });
+        x += 16.0;
+    }
+    if t.unseen && !focused {
         p.circle_filled(egui::pos2(x + 3.0, rect.center().y), 3.0, theme.accent);
         x += 12.0;
     }
-    let title = t.display_title();
+    let title = &t.title;
     let color = if focused { theme.fg } else { theme.muted };
-    let max = ((text_rect.right() - x) / 6.5).max(4.0) as usize;
-    p.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, elide(&title, max), FontId::proportional(12.5), color);
-    if resp.hovered() || focused {
-        if over_close {
-            p.rect_filled(close_rect, CornerRadius::same(3), theme.danger.gamma_multiply(0.2));
-        }
-        let c = if over_close { theme.danger } else { theme.muted };
-        p.text(close_rect.center(), egui::Align2::CENTER_CENTER, "×", FontId::proportional(14.0), c);
+    let max = ((text_right - x) / 6.5).max(4.0) as usize;
+    p.text(egui::pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, elide(title, max), FontId::proportional(12.5), color);
+    let mut buttons = vec![(close_rect, "×", theme.danger)];
+    if t.browser {
+        buttons.push((reload_rect, "⟳", theme.accent));
+        buttons.push((back_rect, "←", theme.accent));
     }
-    let hint = match t.full_title() {
-        Some(full) if full != title => format!("{full}\nDoble clic: renombrar"),
-        _ => "Doble clic: renombrar".to_owned(),
+    if resp.hovered() || focused || t.browser {
+        for (r, label, hot) in &buttons {
+            if over(*r) {
+                p.rect_filled(*r, CornerRadius::same(3), hot.gamma_multiply(0.2));
+            }
+            let c = if over(*r) { *hot } else { theme.muted };
+            if *label == "⟳" {
+                reload_icon(&p, r.center(), c);
+            } else {
+                p.text(r.center(), egui::Align2::CENTER_CENTER, *label, FontId::proportional(14.0), c);
+            }
+        }
+    }
+    let action = if t.browser { "Doble clic: cambiar la dirección" } else { "Doble clic: renombrar" };
+    let hint = match &t.full_title {
+        Some(full) if full != title => format!("{full}\n{action}"),
+        _ => action.to_owned(),
     };
     let resp = resp.on_hover_text(hint);
-    if resp.double_clicked() {
+    if t.browser && resp.clicked() && over(reload_rect) {
+        HeaderAction::Reload
+    } else if t.browser && resp.clicked() && over(back_rect) {
+        HeaderAction::Back
+    } else if resp.double_clicked() {
         HeaderAction::Rename
     } else if resp.middle_clicked() || (resp.clicked() && over_close) {
         HeaderAction::Close
@@ -1607,6 +1770,46 @@ fn pane_header(ui: &mut egui::Ui, rect: Rect, t: &Terminal, focused: bool, editi
     } else {
         HeaderAction::None
     }
+}
+
+/// An address as typed: a bare port is a local server, local addresses go
+/// with `http://` (servers in development rarely have https), others with
+/// `https://`.
+fn with_scheme(url: &str) -> String {
+    let url = url.trim().trim_start_matches(':');
+    if url.contains("://") || url.starts_with("about:") {
+        url.to_owned()
+    } else if !url.is_empty() && url.chars().all(|c| c.is_ascii_digit()) {
+        format!("http://localhost:{url}")
+    } else if url.starts_with("localhost") || url.starts_with("127.") || url.starts_with("0.0.0.0") {
+        format!("http://{url}")
+    } else {
+        format!("https://{url}")
+    }
+}
+
+/// A circular arrow: reload (fonts rarely have ⟳).
+fn reload_icon(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let r = 4.5;
+    let pts: Vec<egui::Pos2> = (0..=20)
+        .map(|i| {
+            let a = -1.2 + i as f32 / 20.0 * 4.9;
+            c + Vec2::new(a.cos(), a.sin()) * r
+        })
+        .collect();
+    let end = pts[0];
+    p.add(egui::Shape::line(pts, Stroke::new(1.3, color)));
+    // The arrowhead at the start of the arc, pointing on round.
+    let tip = end + Vec2::new(2.6, -0.4);
+    p.add(egui::Shape::convex_polygon(vec![tip, end + Vec2::new(-1.0, -2.6), end + Vec2::new(-0.6, 1.4)], color, Stroke::NONE));
+}
+
+/// A small globe: a browser pane.
+fn globe(p: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let s = Stroke::new(1.2, color);
+    p.circle_stroke(c, 5.0, s);
+    p.hline((c.x - 5.0)..=(c.x + 5.0), c.y, s);
+    p.add(egui::Shape::ellipse_stroke(c, Vec2::new(2.2, 5.0), s));
 }
 
 /// A repository's heading in the rail: a chevron that says whether it is
@@ -1852,4 +2055,18 @@ fn style(ctx: &egui::Context) {
         s.spacing.button_padding = Vec2::new(10.0, 5.0);
         s.spacing.item_spacing = Vec2::new(8.0, 6.0);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_scheme;
+
+    #[test]
+    fn addresses_get_the_scheme_they_need() {
+        assert_eq!(with_scheme("3000"), "http://localhost:3000");
+        assert_eq!(with_scheme(":5173"), "http://localhost:5173");
+        assert_eq!(with_scheme("localhost:8080/x"), "http://localhost:8080/x");
+        assert_eq!(with_scheme("example.com"), "https://example.com");
+        assert_eq!(with_scheme("http://a.test"), "http://a.test");
+    }
 }

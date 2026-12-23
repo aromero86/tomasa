@@ -35,6 +35,11 @@ const PAD: f32 = 6.0;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A new pane id, shared by every kind of pane.
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What the PTY thread tells the UI, without ever taking the terminal lock
 /// (the thread holds it while it parses).
 struct Shared {
@@ -198,7 +203,7 @@ impl Terminal {
         font: &TermFont,
         scrollback: usize,
     ) -> Result<Self, String> {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let id = next_id();
         let (cols, lines) = (80, 24);
         let size = WindowSize {
             num_lines: lines as u16,
