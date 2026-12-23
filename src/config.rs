@@ -107,10 +107,20 @@ impl Config {
                         .entry(a.id().to_owned())
                         .or_insert_with(|| a.defaults().iter().map(|s| (*s).to_owned()).collect());
                 }
+                c.sanitize();
                 (c, None)
             }
             Err(e) => (Config::default(), Some(format!("config.toml: {}", e.message()))),
         }
+    }
+
+    /// Values typed by hand into config.toml kept to what the app can draw:
+    /// a font of size 0 would make terminals of endless columns.
+    fn sanitize(&mut self) {
+        let fix = |v: f32, lo: f32, hi: f32, default: f32| if v.is_finite() { v.clamp(lo, hi) } else { default };
+        self.font_size = fix(self.font_size, 8.0, 32.0, 14.0);
+        self.gap = fix(self.gap, 0.0, 24.0, 5.0);
+        self.scrollback = self.scrollback.clamp(100, 100_000);
     }
 
     pub fn save(&self) -> Result<(), String> {

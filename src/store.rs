@@ -13,8 +13,9 @@ pub fn load_repos() -> Vec<PathBuf> {
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
+        // Even those not there now (a disk not mounted): the rail says so,
+        // and the next save does not forget them.
         .map(PathBuf::from)
-        .filter(|p| p.is_dir())
         .collect()
 }
 

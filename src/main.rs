@@ -3,6 +3,7 @@
 
 mod app;
 mod browser;
+mod portless;
 mod config;
 mod fonts;
 mod git;
@@ -21,7 +22,12 @@ fn main() -> eframe::Result {
     // this same executable, and in one of those this hands the process over
     // to CEF and never returns. In the app it only gets ready: CEF starts
     // with the first page.
-    let _runtime = egui_webview::Runtime::new();
+    // Chromium's own log (a failed TLS handshake of some ad on a page…)
+    // would fill the terminal the app was started from: only what kills it.
+    let _runtime = egui_webview::Runtime::with_cef_options(egui_webview::CefInitOptions {
+        log_severity: egui_webview::CefLogSeverity::Fatal,
+        ..Default::default()
+    });
 
     // TERM and COLORTERM for every shell we start.
     alacritty_terminal::tty::setup_env();

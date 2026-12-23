@@ -69,7 +69,12 @@ lateral (o «Configurar…» en el diálogo de worktree nuevo) abre una ventana 
 - **Un puerto propio** para cada worktree, en `$REFINER_PORT`;
 - **La URL** de cada worktree (`http://localhost:$REFINER_PORT`): la barra lateral
   marca los que tienen el servidor en marcha, y `Mod+O` la abre en un panel
-  navegador (ver abajo).
+  navegador (ver abajo);
+- **O [portless](https://portless.sh):** en vez de puertos, una URL con nombre
+  para cada worktree, `https://<rama>.<nombre>.localhost`. La app le pregunta a
+  portless la de cada uno y cuáles están en marcha. El servidor se arranca con
+  `portless run --name <nombre>` (el botón «+ servidor» de Paneles lo añade);
+  la forma corta `portless <nombre> …` no pone la rama delante.
 
 Se guarda en el repo, en `refiner.toml` (`[worktree]`) y `.worktreeinclude`, los
 mismos archivos que lee [refiner](../refiner), así que lo comparte el equipo y

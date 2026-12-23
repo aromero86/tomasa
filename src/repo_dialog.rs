@@ -281,7 +281,8 @@ fn body(ui: &mut egui::Ui, st: &mut State) {
             );
             help(ui, "Corre en un panel propio, que se queda abierto para que veas cómo va.");
         });
-        field(ui, "Paneles", |ui| panes(ui, &mut st.setup.panes));
+        let portless = st.setup.portless.clone();
+        field(ui, "Paneles", |ui| panes(ui, &mut st.setup.panes, &portless));
     });
 
     card(ui, "Al borrarlo", |ui| {
@@ -292,12 +293,40 @@ fn body(ui: &mut egui::Ui, st: &mut State) {
     });
 
     card(ui, "Navegador", |ui| {
-        field(ui, "URL", |ui| {
-            ui.add(mono(&mut st.setup.url, "http://localhost:$REFINER_PORT"));
-            help(ui, "La página de cada worktree: $REFINER_PORT se cambia por su puerto. La barra lateral marca los que tienen el servidor en marcha, y Mod+O la abre.");
+        crate::portless::look_up(ui.ctx());
+        let mut on = !st.setup.portless.trim().is_empty();
+        field(ui, "portless", |ui| {
+            ui.add_space(4.0);
+            if ui.checkbox(&mut on, "Una URL con nombre para cada worktree").changed() {
+                st.setup.portless = if on { crate::portless::default_name(&st.repo) } else { String::new() };
+            }
+            match crate::portless::known_installed() {
+                Some(false) => help(ui, "No encuentro portless: npm i -g portless (necesita Node 24)."),
+                None => help(ui, "Buscando portless…"),
+                Some(true) => help(ui, "Sin puertos: cada worktree queda en https://<rama>.<nombre>.localhost."),
+            }
         });
+        if on {
+            field(ui, "Nombre", |ui| {
+                ui.add(mono(&mut st.setup.portless, "myapp"));
+                let name = st.setup.portless.trim();
+                help(ui, &format!(
+                    "Arranca el servidor con «portless run --name {name}» (el script dev del package.json; o detrás, otro comando): el botón «+ servidor» de Paneles lo añade. La forma corta «portless {name} …» no pone la rama delante. La barra lateral marca los worktrees con él en marcha, y Mod+O abre su página."
+                ));
+            });
+        } else {
+            field(ui, "URL", |ui| {
+                ui.add(mono(&mut st.setup.url, "http://localhost:$REFINER_PORT"));
+                help(ui, "La página de cada worktree: $REFINER_PORT se cambia por su puerto. La barra lateral marca los que tienen el servidor en marcha, y Mod+O la abre.");
+            });
+        }
     });
 
+    // portless hands out the ports itself.
+    if !st.setup.portless.trim().is_empty() {
+        ui.add_space(12.0);
+        return;
+    }
     card(ui, "Puertos", |ui| {
         field(ui, "Puerto propio", |ui| {
             ui.add_space(4.0);
@@ -310,7 +339,7 @@ fn body(ui: &mut egui::Ui, st: &mut State) {
 
 /// The panes a new worktree opens with: title and command, reordered with the
 /// arrows.
-fn panes(ui: &mut egui::Ui, list: &mut Vec<PaneSpec>) {
+fn panes(ui: &mut egui::Ui, list: &mut Vec<PaneSpec>, portless: &str) {
     let theme = Theme::get();
     let mut remove = None;
     let mut swap = None;
@@ -352,9 +381,14 @@ fn panes(ui: &mut egui::Ui, list: &mut Vec<PaneSpec>) {
         if ui.add(add("+ Panel")).clicked() {
             list.push(PaneSpec::default());
         }
-        for (title, cmd) in [("claude", "claude"), ("lazygit", "lazygit"), ("refiner", "refiner")] {
+        // With portless, the server: `portless run` alone runs the package's
+        // `dev` script, with the branch in front of the name.
+        let server = (!portless.trim().is_empty()).then(|| format!("portless run --name {}", portless.trim()));
+        let quick = [("servidor", server), ("claude", Some("claude".into())), ("lazygit", Some("lazygit".into())), ("refiner", Some("refiner".into()))];
+        for (title, cmd) in quick {
+            let Some(cmd) = cmd else { continue };
             if !list.iter().any(|p| p.command == cmd) && ui.add(add(&format!("+ {title}"))).clicked() {
-                list.push(PaneSpec { title: title.into(), command: cmd.into() });
+                list.push(PaneSpec { title: title.into(), command: cmd });
             }
         }
     });

@@ -391,8 +391,9 @@ impl Terminal {
         // An id of its own, so the focus follows the terminal when tiles move.
         let resp = ui.interact(rect, egui::Id::unique(("terminal", self.id)), Sense::click_and_drag());
         let inner = rect.shrink(PAD);
-        let cols = ((inner.width() / font.cell.x).floor() as usize).max(2);
-        let lines = ((inner.height() / font.cell.y).floor() as usize).max(1);
+        // A PTY counts in u16; a font with no width would make endless columns.
+        let cols = ((inner.width() / font.cell.x.max(1.0)).floor() as usize).clamp(2, 1000);
+        let lines = ((inner.height() / font.cell.y.max(1.0)).floor() as usize).clamp(1, 1000);
         self.resize(cols, lines, font);
 
         if take_focus || resp.clicked() || resp.drag_started() {

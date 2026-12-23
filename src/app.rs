@@ -105,6 +105,8 @@ enum Job {
     /// A repo's worktrees, and each one's page with whether its server answers.
     Refreshed(PathBuf, Result<Vec<Worktree>, String>, HashMap<PathBuf, (String, bool)>),
     Created(PathBuf, Result<PathBuf, String>),
+    /// A worktree about to be removed: its panes close first.
+    Closing(PathBuf),
     Removed(PathBuf, PathBuf, Result<(), String>),
 }
 
@@ -114,6 +116,8 @@ enum Dialog {
     /// How the repo makes its worktrees.
     RepoSetup(Box<repo_dialog::State>),
     RemoveWorktree { repo: PathBuf, path: PathBuf, label: String, force: bool, error: Option<String>, busy: bool },
+    /// Taking a repo off the list while it has panes open: they would close.
+    ForgetRepo { repo: PathBuf, panes: usize },
     /// Jump to any pane of any worktree by typing part of its name.
     Picker { query: String, selected: usize },
     /// The shortcut being recorded: its action, and which of its shortcuts it
@@ -152,6 +156,9 @@ pub struct App {
     renaming: Option<(u64, String)>,
     /// A short message at the bottom, and when it appeared.
     toast: Option<(String, Instant)>,
+    /// config.toml has an error: what the app runs with are the defaults, and
+    /// saving them would wipe the user's file. Kept until it parses again.
+    config_broken: Option<String>,
 }
 
 impl App {
@@ -176,10 +183,12 @@ impl App {
             focus_terminal: true,
             renaming: None,
             toast: None,
+            config_broken: None,
         };
         app.apply_config(&cc.egui_ctx);
         if let Some(e) = config_error {
-            app.toast(e);
+            app.toast(e.clone());
+            app.config_broken = Some(e);
         }
         for path in crate::store::load_repos() {
             app.add_repo_path(&path, false);
@@ -246,6 +255,9 @@ impl App {
                     }
                     list
                 });
+                if result.is_ok() {
+                    crate::worktree_setup::prune_ports(&path);
+                }
                 let pages = match &result {
                     Ok(list) => pages_of(&path, list),
                     Err(_) => HashMap::new(),
@@ -260,23 +272,41 @@ impl App {
         while let Ok(job) = self.jobs_rx.try_recv() {
             match job {
                 Job::Refreshed(path, result, pages) => {
+                    let spaces = &mut self.spaces;
                     if let Some(repo) = self.repos.iter_mut().find(|r| r.path == path) {
                         repo.refreshing = false;
                         repo.pages = pages;
                         match result {
-                            Ok(list) => {
+                            Ok(mut list) => {
+                                // A worktree removed outside (or its folder deleted)
+                                // keeps its row while it has panes: whatever runs in
+                                // them is the user's, and they must stay reachable.
+                                for old in &repo.worktrees {
+                                    if list.iter().any(|w| w.path == old.path) {
+                                        continue;
+                                    }
+                                    if spaces.get(&old.path).is_some_and(|s| s.len() > 0) {
+                                        list.push(Worktree { gone: true, changes: None, ..old.clone() });
+                                    } else {
+                                        spaces.remove(&old.path);
+                                    }
+                                }
                                 repo.worktrees = list;
                                 repo.error = None;
                             }
                             Err(e) => repo.error = Some(e),
                         }
                     }
-                    // Terminals of worktrees that are gone (removed outside) stay
-                    // until closed: whatever runs in them is the user's.
+                    // The worktree on screen went away with nothing open in it.
+                    if self.selected.as_ref().is_some_and(|s| self.repo_of(s).is_none()) {
+                        self.selected = self.flat_worktrees().into_iter().next();
+                    }
                 }
                 Job::Created(repo, result) => match result {
                     Ok(path) => {
-                        self.dialog = None;
+                        if matches!(self.dialog, Some(Dialog::NewWorktree { .. })) {
+                            self.dialog = None;
+                        }
                         self.selected = Some(path.clone());
                         self.open_initial_panes(ctx, &path, &repo);
                         self.refresh_all(ctx);
@@ -285,12 +315,21 @@ impl App {
                         if let Some(Dialog::NewWorktree { error, busy, .. }) = &mut self.dialog {
                             *error = Some(e);
                             *busy = false;
+                        } else {
+                            self.toast(format!("No se pudo crear el worktree: {e}"));
                         }
                     }
                 },
+                Job::Closing(path) => {
+                    // A process still in the folder would keep it (and on
+                    // Windows, block the removal).
+                    self.spaces.remove(&path);
+                }
                 Job::Removed(repo, path, result) => match result {
                     Ok(()) => {
-                        self.dialog = None;
+                        if matches!(self.dialog, Some(Dialog::RemoveWorktree { .. })) {
+                            self.dialog = None;
+                        }
                         if self.selected.as_ref() == Some(&path) {
                             self.selected = Some(repo.clone());
                         }
@@ -300,6 +339,8 @@ impl App {
                         if let Some(Dialog::RemoveWorktree { error, busy, .. }) = &mut self.dialog {
                             *error = Some(e);
                             *busy = false;
+                        } else {
+                            self.toast(format!("No se pudo eliminar {}: {e}", path.display()));
                         }
                     }
                 },
@@ -468,12 +509,22 @@ impl App {
     }
 
     fn save_config(&mut self, ctx: &egui::Context) {
+        self.persist_config();
+        self.apply_config(ctx);
+    }
+
+    /// Writes config.toml, unless the user's own has an error: then the
+    /// change holds until the app closes, and the file is left as it is.
+    fn persist_config(&mut self) {
+        if let Some(e) = &self.config_broken {
+            self.toast(format!("{e} · No se guarda nada hasta que lo arregles"));
+            return;
+        }
         if let Err(e) = self.config.save() {
             self.toast(format!("No se pudo guardar config.toml: {e}"));
         }
         // Our own write is not a change to reload.
         self.config_mtime = mtime(config::config_file());
-        self.apply_config(ctx);
     }
 
     /// Reloads config.toml when edited by hand, and the theme when Omarchy
@@ -487,8 +538,12 @@ impl App {
             self.config_mtime = m;
             let (config, error) = Config::load();
             match error {
-                Some(e) => self.toast(e),
+                Some(e) => {
+                    self.toast(e.clone());
+                    self.config_broken = Some(e);
+                }
                 None => {
+                    self.config_broken = None;
                     self.config = config;
                     self.apply_config(ctx);
                 }
@@ -662,6 +717,15 @@ impl App {
     fn page_url(&mut self, worktree: &Path, complain: bool) -> Option<String> {
         let repo = self.repo_of(worktree)?;
         let setup = RepoSetup::load(&repo);
+        let name = setup.portless.trim();
+        if !name.is_empty() {
+            let url = crate::portless::url(name, worktree);
+            if url.is_none() && complain {
+                let why = if crate::portless::installed() { "portless no dio su URL" } else { "no encuentro portless (npm i -g portless)" };
+                self.toast(format!("Sin página: {why}"));
+            }
+            return url;
+        }
         if setup.url.trim().is_empty() {
             if complain {
                 self.toast("Este repo no tiene URL: ponla en «Configurar worktrees…»".into());
@@ -692,10 +756,7 @@ impl App {
 
     fn toggle_sidebar(&mut self) {
         self.config.sidebar_compact = !self.config.sidebar_compact;
-        if let Err(e) = self.config.save() {
-            self.toast(format!("No se pudo guardar config.toml: {e}"));
-        }
-        self.config_mtime = mtime(config::config_file());
+        self.persist_config();
     }
 
     /// The rail as a strip of icons: one per worktree, grouped by repo.
@@ -739,6 +800,9 @@ impl App {
                         if n > 0 {
                             tip.push_str(&format!("\n{n} paneles"));
                         }
+                        if wt.gone {
+                            tip.push_str("\nYa no existe: se eliminó fuera de la app");
+                        }
                         if r.on_hover_text(tip).clicked() {
                             select = Some(wt.path.clone());
                         }
@@ -767,6 +831,7 @@ impl App {
         let mut remove: Option<(PathBuf, PathBuf, String)> = None;
         let mut new_term: Option<(PathBuf, PathBuf)> = None;
         let mut close_repo: Option<PathBuf> = None;
+        let mut forget: Option<PathBuf> = None;
         let mut toggle: Option<PathBuf> = None;
         let mut configure: Option<PathBuf> = None;
         let mut open_page: Option<(PathBuf, bool)> = None;
@@ -860,10 +925,23 @@ impl App {
                     if resp.clicked() {
                         select = Some(wt.path.clone());
                     }
-                    if resp.double_clicked() && n_terms == 0 {
+                    if resp.double_clicked() && n_terms == 0 && !wt.gone {
                         new_term = Some((wt.path.clone(), repo.path.clone()));
                     }
-                    resp.on_hover_text(wt.path.display().to_string()).context_menu(|ui| {
+                    let hover = if wt.gone {
+                        format!("{}\nEl worktree se eliminó fuera de la app; sus paneles siguen abiertos.", wt.path.display())
+                    } else {
+                        wt.path.display().to_string()
+                    };
+                    if wt.gone {
+                        resp.on_hover_text(hover).context_menu(|ui| {
+                            if ui.button("Cerrar sus paneles").clicked() {
+                                forget = Some(wt.path.clone());
+                            }
+                        });
+                        continue;
+                    }
+                    resp.on_hover_text(hover).context_menu(|ui| {
                         if ui.button("Nueva terminal").clicked() {
                             new_term = Some((wt.path.clone(), repo.path.clone()));
                         }
@@ -927,19 +1005,46 @@ impl App {
         if let Some((repo, path, label)) = remove {
             self.dialog = Some(Dialog::RemoveWorktree { repo, path, label, force: false, error: None, busy: false });
         }
-        if let Some(p) = close_repo {
-            // Its terminals go with it.
-            if let Some(r) = self.repos.iter().find(|r| r.path == p) {
-                for w in &r.worktrees {
-                    self.spaces.remove(&w.path);
-                }
+        if let Some(p) = forget {
+            self.spaces.remove(&p);
+            for r in &mut self.repos {
+                r.worktrees.retain(|w| w.path != p);
             }
-            self.repos.retain(|r| r.path != p);
-            if self.selected.as_ref().is_some_and(|s| self.repo_of(s).is_none()) {
+            if self.selected.as_ref() == Some(&p) {
                 self.selected = self.flat_worktrees().into_iter().next();
             }
-            self.save_repos();
         }
+        if let Some(p) = close_repo {
+            let panes = self.repo_panes(&p);
+            if panes > 0 {
+                self.dialog = Some(Dialog::ForgetRepo { repo: p, panes });
+            } else {
+                self.forget_repo(&p);
+            }
+        }
+    }
+
+    /// How many panes are open in the repo's worktrees.
+    fn repo_panes(&self, repo: &Path) -> usize {
+        self.repos
+            .iter()
+            .find(|r| r.path == repo)
+            .map(|r| r.worktrees.iter().filter_map(|w| self.spaces.get(&w.path)).map(|s| s.len()).sum())
+            .unwrap_or(0)
+    }
+
+    /// Takes the repo off the list; its panes close with it.
+    fn forget_repo(&mut self, p: &Path) {
+        if let Some(r) = self.repos.iter().find(|r| r.path == p) {
+            for w in &r.worktrees {
+                self.spaces.remove(&w.path);
+            }
+        }
+        self.repos.retain(|r| r.path != p);
+        if self.selected.as_ref().is_some_and(|s| self.repo_of(s).is_none()) {
+            self.selected = self.flat_worktrees().into_iter().next();
+        }
+        self.save_repos();
     }
 
     fn workspace(&mut self, ui: &mut egui::Ui) {
@@ -1428,6 +1533,26 @@ impl App {
                         }
                     });
                 }
+                Dialog::ForgetRepo { repo, panes } => {
+                    let name = repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ui.label(RichText::new("Quitar de la lista").size(17.0).strong());
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "«{name}» tiene {panes} {} abiertos, que se cerrarán con lo que corra en ellos. La carpeta no se toca.",
+                        if *panes == 1 { "panel" } else { "paneles" }
+                    ));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancelar").clicked() {
+                            close = true;
+                        }
+                        if ui.button(RichText::new("Quitar y cerrarlos").color(theme.danger)).clicked() {
+                            let repo = repo.clone();
+                            close = true;
+                            action = Some(Box::new(move |app, _| app.forget_repo(&repo)));
+                        }
+                    });
+                }
                 Dialog::RemoveWorktree { repo, path, label, force, error, busy } => {
                     ui.label(RichText::new("Eliminar worktree").size(17.0).strong());
                     ui.add_space(6.0);
@@ -1447,11 +1572,21 @@ impl App {
                             *busy = true;
                             *error = None;
                             let (repo, path, force, tx, ctx2) = (repo.clone(), path.clone(), *force, self.jobs_tx.clone(), ctx.clone());
-                            action = Some(Box::new(move |app, _| {
-                                // A process still in the folder would keep it (and on
-                                // Windows, block the removal).
-                                app.spaces.remove(&path);
+                            action = Some(Box::new(move |_, _| {
                                 std::thread::spawn(move || {
+                                    // Git refuses a worktree with changes unless forced:
+                                    // ask first, so that its panes (a claude midway,
+                                    // a server) are not closed for nothing.
+                                    if !force && git::count_changes(&path).is_some_and(|n| n > 0) {
+                                        let e = "Tiene cambios sin guardar: marca «Forzar» para eliminarlo igualmente".to_owned();
+                                        let _ = tx.send(Job::Removed(repo, path, Err(e)));
+                                        ctx2.request_repaint();
+                                        return;
+                                    }
+                                    let _ = tx.send(Job::Closing(path.clone()));
+                                    ctx2.request_repaint();
+                                    // A moment for the shells to end.
+                                    std::thread::sleep(Duration::from_millis(400));
                                     // The repo's archive script, before the folder goes.
                                     let setup = RepoSetup::load(&repo);
                                     if !setup.archive.trim().is_empty() {
@@ -1578,6 +1713,9 @@ fn worktree_row(ui: &mut egui::Ui, wt: &Worktree, selected: bool, n_terms: usize
         name_color,
     );
     let mut sub = wt.dir_name();
+    if wt.gone {
+        sub = format!("{sub}  ·  ya no existe");
+    }
     if let Some(n) = wt.changes {
         if n > 0 {
             sub = format!("{sub}  ·  {n} cambios");
@@ -1588,7 +1726,7 @@ fn worktree_row(ui: &mut egui::Ui, wt: &Worktree, selected: bool, n_terms: usize
         egui::Align2::LEFT_TOP,
         elide(&sub, ((rect.width() - 50.0) / 6.0) as usize),
         FontId::proportional(11.0),
-        theme.muted,
+        if wt.gone { theme.danger } else { theme.muted },
     );
     // Right side: how many terminals, and a dot when one printed something
     // while you were elsewhere.
@@ -1781,11 +1919,19 @@ fn with_scheme(url: &str) -> String {
         url.to_owned()
     } else if !url.is_empty() && url.chars().all(|c| c.is_ascii_digit()) {
         format!("http://localhost:{url}")
-    } else if url.starts_with("localhost") || url.starts_with("127.") || url.starts_with("0.0.0.0") {
+    } else if is_local_host(url) {
         format!("http://{url}")
     } else {
         format!("https://{url}")
     }
+}
+
+/// Whether the address is this machine: `localhost`, `127.…`, `0.0.0.0`, or
+/// a name under `.localhost` (portless), where servers rarely have https.
+fn is_local_host(url: &str) -> bool {
+    let host = url.split(['/', '?', '#']).next().unwrap_or(url);
+    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    host == "localhost" || host.ends_with(".localhost") || host.starts_with("127.") || host == "0.0.0.0"
 }
 
 /// A circular arrow: reload (fonts rarely have ⟳).
@@ -1870,6 +2016,19 @@ fn footer_button(ui: &mut egui::Ui, label: &str, shortcut: &str) -> egui::Respon
 /// server answers there. Run off the UI thread: it knocks on local ports.
 fn pages_of(repo: &Path, list: &[Worktree]) -> HashMap<PathBuf, (String, bool)> {
     let setup = RepoSetup::load(repo);
+    let name = setup.portless.trim();
+    if !name.is_empty() {
+        // portless names them, and knows which are running.
+        let active = crate::portless::active_hosts();
+        return list
+            .iter()
+            .filter_map(|w| {
+                let url = crate::portless::url(name, &w.path)?;
+                let up = active.contains(crate::portless::host_of(&url));
+                Some((w.path.clone(), (url, up)))
+            })
+            .collect();
+    }
     if setup.url.trim().is_empty() {
         return HashMap::new();
     }
@@ -2068,5 +2227,7 @@ mod tests {
         assert_eq!(with_scheme("localhost:8080/x"), "http://localhost:8080/x");
         assert_eq!(with_scheme("example.com"), "https://example.com");
         assert_eq!(with_scheme("http://a.test"), "http://a.test");
+        assert_eq!(with_scheme("contablio.localhost:1355"), "http://contablio.localhost:1355");
+        assert_eq!(with_scheme("127.0.0.1:4000"), "http://127.0.0.1:4000");
     }
 }

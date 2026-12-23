@@ -36,6 +36,9 @@ pub struct RepoSetup {
     /// The page a worktree serves, `$REFINER_PORT` standing for its port:
     /// `http://localhost:$REFINER_PORT`.
     pub url: String,
+    /// The app's name for portless; when set, portless gives each worktree
+    /// its URL (`https://<branch>.<name>.localhost`) instead of `url`.
+    pub portless: String,
     pub panes: Vec<PaneSpec>,
     /// `.worktreeinclude`: ignored files copied from the main worktree.
     pub include: Vec<String>,
@@ -50,6 +53,7 @@ impl Default for RepoSetup {
             archive: String::new(),
             port: false,
             url: String::new(),
+            portless: String::new(),
             panes: Vec::new(),
             include: Vec::new(),
         }
@@ -75,6 +79,7 @@ impl RepoSetup {
                     s.archive = str_of("archive").unwrap_or_default();
                     s.base = str_of("base").unwrap_or_default();
                     s.url = str_of("url").unwrap_or_default();
+                    s.portless = str_of("portless").unwrap_or_default();
                     if let Some(l) = str_of("location").filter(|l| !l.trim().is_empty()) {
                         s.location = l;
                     }
@@ -120,6 +125,7 @@ impl RepoSetup {
             set("archive", self.archive.trim(), !self.archive.trim().is_empty());
             set("base", self.base.trim(), !self.base.trim().is_empty());
             set("url", self.url.trim(), !self.url.trim().is_empty());
+            set("portless", self.portless.trim(), !self.portless.trim().is_empty());
             set("location", self.location.trim(), self.location.trim() != DEFAULT_LOCATION && !self.location.trim().is_empty());
             if self.port {
                 w.remove("port");
@@ -384,6 +390,20 @@ pub fn held_port(main: &Path, worktree: &Path) -> Option<u16> {
     read_ports(&ports_file(main)?).get(&worktree.to_string_lossy().into_owned()).copied()
 }
 
+/// Frees the ports of worktrees whose folder is gone (removed outside the
+/// app, or by hand), so their blocks are handed out again.
+pub fn prune_ports(main: &Path) {
+    let Some(file) = ports_file(main) else { return };
+    let mut ports = read_ports(&file);
+    let before = ports.len();
+    ports.retain(|path, _| Path::new(path).exists());
+    if ports.len() != before {
+        if let Ok(text) = serde_json::to_string_pretty(&ports) {
+            let _ = write_atomic(&file, &(text + "\n"));
+        }
+    }
+}
+
 pub fn release_port(main: &Path, worktree: &Path) {
     let Some(file) = ports_file(main) else { return };
     let mut ports = read_ports(&file);
@@ -393,6 +413,9 @@ pub fn release_port(main: &Path, worktree: &Path) {
         }
     }
 }
+
+/// How long the archive script may take before it is stopped.
+const SCRIPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Runs a script of the repo's (`archive`) in `dir` and waits for it.
 pub fn run_script(script: &str, dir: &Path, env: &[(String, String)]) -> Result<(), String> {
@@ -405,12 +428,37 @@ pub fn run_script(script: &str, dir: &Path, env: &[(String, String)]) -> Result<
         c.args(["-c", script]);
         c
     };
-    cmd.current_dir(dir).envs(env.iter().map(|(k, v)| (k, v))).stdin(std::process::Stdio::null());
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if out.status.success() {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.current_dir(dir).envs(env.iter().map(|(k, v)| (k, v))).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    // Read as it comes, or a chatty script would fill the pipe and stall.
+    let mut stderr = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = stderr.as_mut() {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    // A script that never ends (waiting on a question, a server it started
+    // in the foreground) must not hold the removal forever.
+    let deadline = std::time::Instant::now() + SCRIPT_TIMEOUT;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("no terminó en {} s y se detuvo", SCRIPT_TIMEOUT.as_secs()));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    let err = reader.join().unwrap_or_default();
+    if status.success() {
         Ok(())
     } else {
-        let err = String::from_utf8_lossy(&out.stderr);
         Err(err.lines().last().unwrap_or("falló").to_owned())
     }
 }

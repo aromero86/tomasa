@@ -12,6 +12,9 @@ pub struct Worktree {
     pub is_main: bool,
     /// Lines `git status --porcelain` shows; `None` until counted.
     pub changes: Option<usize>,
+    /// Gone from git (removed outside the app) but its panes are still open:
+    /// it stays in the rail until they are closed.
+    pub gone: bool,
 }
 
 impl Worktree {
@@ -28,8 +31,15 @@ impl Worktree {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    if !cwd.is_dir() {
+        return Err(format!("No existe la carpeta {}", cwd.display()));
+    }
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(cwd).stdin(Stdio::null());
+    // Never wait on a question nobody sees (a password, a passphrase): fail
+    // instead. And the periodic `status` takes no lock, or it would clash
+    // with the git the user runs in a terminal ("index.lock exists").
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GIT_OPTIONAL_LOCKS", "0");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -63,6 +73,7 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
     let out = git(repo, &["worktree", "list", "--porcelain"])?;
     let mut list = Vec::new();
     let mut cur: Option<Worktree> = None;
+    let mut bare = false;
     for line in out.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             if let Some(w) = cur.take() {
@@ -71,15 +82,18 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>, String> {
             cur = Some(Worktree {
                 path: PathBuf::from(p),
                 branch: None,
-                is_main: list.is_empty(),
+                is_main: list.is_empty() && !bare,
                 changes: None,
+                gone: false,
             });
         } else if let Some(b) = line.strip_prefix("branch ") {
             if let Some(w) = cur.as_mut() {
                 w.branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_owned());
             }
         } else if line == "bare" {
+            // A bare repo has no main checkout: none of its worktrees is main.
             cur = None;
+            bare = true;
         } else if line.starts_with("prunable") {
             // Its directory is gone: nothing to open a terminal in.
             cur = None;
