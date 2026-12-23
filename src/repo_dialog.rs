@@ -186,7 +186,7 @@ fn body(ui: &mut egui::Ui, st: &mut State) {
         field(ui, "Carpeta", |ui| {
             ui.add(mono(&mut st.setup.location, DEFAULT_LOCATION));
             let p = st.setup.path_for(&st.repo, example);
-            help(ui, &format!("{{repo}} es la carpeta del repo y {{rama}} la rama, con las / cambiadas por -. Con «{example}»: {}", p.display()));
+            help(ui, &format!("{{repo}} es la carpeta del repo y {{rama}} la rama, con las / cambiadas por -. Con «{example}»: {}", crate::app::shown(&p)));
         });
         field(ui, "Rama de partida", |ui| {
             let auto = match &st.default_base {

@@ -108,7 +108,8 @@ impl Workspace {
 enum Job {
     /// A repo's worktrees, and each one's page with whether its server answers.
     Refreshed(PathBuf, Result<Vec<Worktree>, String>, HashMap<PathBuf, (String, bool)>),
-    Created(PathBuf, Result<PathBuf, String>),
+    /// The repo, the branch, and the new worktree's folder.
+    Created(PathBuf, String, Result<PathBuf, String>),
     /// A worktree about to be removed: its panes close first.
     Closing(PathBuf),
     Removed(PathBuf, PathBuf, Result<(), String>),
@@ -343,15 +344,25 @@ impl App {
                             Err(e) => repo.error = Some(e),
                         }
                     }
-                    // The worktree on screen went away with nothing open in it.
-                    if self.selected.as_ref().is_some_and(|s| self.repo_of(s).is_none()) {
+                    // The worktree on screen went away with nothing open in it. (Its
+                    // folder still there means a refresh older than the worktree.)
+                    if self.selected.as_ref().is_some_and(|s| self.repo_of(s).is_none() && !s.is_dir()) {
                         self.selected = self.flat_worktrees().into_iter().next();
                     }
                 }
-                Job::Created(repo, result) => match result {
+                Job::Created(repo, branch, result) => match result {
                     Ok(path) => {
                         if matches!(self.dialog, Some(Dialog::NewWorktree { .. })) {
                             self.dialog = None;
+                        }
+                        // In the rail at once: a refresh that lands before this
+                        // repo's own (another repo's, say) must not take the
+                        // selection away from a worktree it has not heard of.
+                        if let Some(r) = self.repos.iter_mut().find(|r| r.path == repo) {
+                            if !r.worktrees.iter().any(|w| w.path == path) {
+                                let w = Worktree { path: path.clone(), branch: Some(branch), is_main: false, changes: None, gone: false };
+                                r.worktrees.push(w);
+                            }
                         }
                         self.selected = Some(path.clone());
                         self.open_initial_panes(ctx, &path, &repo);
@@ -943,7 +954,7 @@ impl App {
                     if header.clicked() {
                         toggle = Some(repo.path.clone());
                     }
-                    header.on_hover_text(repo.path.display().to_string()).context_menu(|ui| {
+                    header.on_hover_text(shown(&repo.path)).context_menu(|ui| {
                         if ui.button("Nuevo worktree…").clicked() {
                             new_wt = Some(repo.path.clone());
                         }
@@ -989,9 +1000,9 @@ impl App {
                         new_term = Some((wt.path.clone(), repo.path.clone()));
                     }
                     let hover = if wt.gone {
-                        format!("{}\nEl worktree se eliminó fuera de la app; sus paneles siguen abiertos.", wt.path.display())
+                        format!("{}\nEl worktree se eliminó fuera de la app; sus paneles siguen abiertos.", shown(&wt.path))
                     } else {
-                        wt.path.display().to_string()
+                        shown(&wt.path)
                     };
                     if wt.gone {
                         resp.on_hover_text(hover).context_menu(|ui| {
@@ -1550,7 +1561,7 @@ impl App {
                     // What will happen, as the repo is set up.
                     let dest = setup.path_for(repo, if b.is_empty() { "<rama>" } else { b });
                     let base = if setup.base.is_empty() { "la principal del remoto".to_owned() } else { setup.base.clone() };
-                    let mut lines = vec![("En", dest.display().to_string()), ("Desde", base)];
+                    let mut lines = vec![("En", shown(&dest)), ("Desde", base)];
                     if !setup.include.is_empty() {
                         lines.push(("Copia", setup.include.join(", ")));
                     }
@@ -1588,7 +1599,7 @@ impl App {
                                     crate::worktree_setup::copy_included(&repo, &path, &setup.include);
                                     path
                                 });
-                                let _ = tx.send(Job::Created(repo, r));
+                                let _ = tx.send(Job::Created(repo, branch, r));
                                 ctx.request_repaint();
                             });
                         }
@@ -1617,7 +1628,7 @@ impl App {
                 Dialog::RemoveWorktree { repo, path, label, force, error, busy } => {
                     ui.label(RichText::new("Eliminar worktree").size(17.0).strong());
                     ui.add_space(6.0);
-                    ui.label(format!("Se borrará la carpeta {} y se cerrarán sus terminales. La rama «{label}» se conserva.", path.display()));
+                    ui.label(format!("Se borrará la carpeta {} y se cerrarán sus terminales. La rama «{label}» se conserva.", shown(path)));
                     ui.add_space(6.0);
                     ui.checkbox(force, "Forzar aunque tenga cambios sin guardar");
                     if let Some(e) = error {
@@ -2216,6 +2227,16 @@ fn elide(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max - 1).collect();
         out.push('…');
         out
+    }
+}
+
+/// A path to show: under the home folder it starts with ~.
+pub fn shown(path: &Path) -> String {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => path.display().to_string(),
     }
 }
 
