@@ -1,7 +1,9 @@
 # refiner-desktop
 
 Un gestor de worktrees de git en el que cada worktree es un escritorio de
-terminales en mosaico, al estilo de Hyprland. En cada panel corre lo que quieras:
+terminales al estilo de niri: columnas en una tira que se desplaza de lado.
+Abrir un panel no encoge los demás; cada columna tiene su ancho, y la vista se
+desplaza para que el panel con el foco se vea entero. En cada panel corre lo que quieras:
 `refiner`, `claude`, `opencode`, `lazygit`, `nvim`, el servidor de desarrollo…
 
 - **Nativo y ligero:** Rust + egui (OpenGL) + `alacritty_terminal`. Unos 70 MB
@@ -9,6 +11,8 @@ terminales en mosaico, al estilo de Hyprland. En cada panel corre lo que quieras
 - **Los worktrees siguen vivos:** al cambiar de worktree, sus terminales siguen
   ejecutándose; un punto en la barra lateral avisa de que hay salida nueva.
 - **Varios repos** en la barra lateral, guardados entre sesiones.
+- **Cada panel con su título:** el programa que corre en él, o el que le pongas
+  (doble clic en la cabecera, o `Mod+E`).
 
 ## Uso
 
@@ -22,25 +26,49 @@ Cada terminal recibe `REFINER_ROOT_PATH`, `REFINER_WORKTREE_PATH` y
 
 ## Atajos
 
-`Mod` es `Ctrl+Shift` (`Cmd` en macOS): las combinaciones que las apps de
-terminal dejan libres.
+`Mod` es `Ctrl+Shift` (`Cmd` en macOS), y se puede cambiar a `Ctrl+Alt` o `Alt`
+en los ajustes. La app lee sus atajos antes que el panel, así que salen de
+cualquier programa (claude, nvim…); y como las terminales no distinguen
+`Ctrl+Shift+letra` de `Ctrl+letra`, ninguno de esos programas los echa en falta.
+`Mod2` es Mod con una tecla más (`Alt`, o `Shift` si Mod ya lleva `Alt`).
 
 | Atajo | Acción |
 |-|-|
-| `Mod+Enter` / `Mod+T` | Panel nuevo (divide el panel con el foco) |
+| `Mod+Enter` / `Mod+T` | Panel nuevo, a la derecha del que tiene el foco |
 | `Mod+W` | Cerrar el panel |
-| `Mod+←↓↑→` / `Mod+H J K L` | Mover el foco |
-| `Mod+Alt+←↓↑→` | Intercambiar con el panel vecino |
-| `Alt+Shift+←↓↑→` | Redimensionar (o arrastra el hueco entre paneles) |
-| `Mod+F` | Zoom del panel |
-| `Mod+S` | Alternar la dirección del split |
+| `Mod+←→` / `Mod+H L` | Foco al panel de al lado |
+| `Mod+Inicio` / `Mod+Fin` | Foco al primer / último panel |
+| `Mod2+←→` | Mover la columna por la tira |
+| `Mod+E` | Renombrar el panel |
+| `Mod+R` | Ancho siguiente: ⅓ → ½ → ⅔ → completo |
+| `Mod+-` / `Mod++` | Estrechar / ensanchar un 10 % (o arrastra el borde derecho) |
+| `Mod+F` | Maximizar la columna, y volver |
+| `Mod+Espacio` / `Mod+P` | Buscar un panel en cualquier worktree |
 | `Alt+1…9` | Ir al panel n |
+| `Mod+↑↓` / `Mod+J K` / `Alt+↑↓` | Worktree anterior / siguiente |
 | `Mod+1…9` | Ir al worktree n |
-| `Alt+↑↓` / `Mod+PgUp PgDn` | Worktree anterior / siguiente |
 | `Mod+N` | Worktree nuevo |
 | `Mod+C` / `Mod+V` | Copiar la selección / pegar |
 | `Shift+PgUp PgDn`, rueda | Historial (5.000 líneas por terminal) |
-| `Mod++` `Mod+-` `Mod+0` | Tamaño de letra |
+| `Mod2++` `Mod2+-` `Mod2+0` | Tamaño de letra |
+| `Mod+,` | Ajustes |
 
-Fuente: la monoespaciada del sistema (`fc-match monospace`, Menlo, Cascadia);
-se puede cambiar con `REFINER_FONT=/ruta/a/fuente.ttf`.
+## Ajustes, atajos y temas
+
+`Mod+,` (o el botón de abajo en la barra lateral) abre los ajustes: el tema, la fuente, el espacio entre paneles, el historial, la tecla Mod y todos los atajos
+agrupados por función (clic en uno y pulsa la combinación nueva; × lo quita). Se guardan en
+`~/.config/refiner-desktop/config.toml` (en macOS, `~/Library/Application Support`;
+en Windows, `%APPDATA%`), que también se puede editar a mano: la app lo recarga al
+guardarlo.
+
+Los temas usan el formato `colors.toml` de [Omarchy](https://github.com/basecamp/omarchy)
+(`accent`, `background`, `foreground`, `dark_background`, los ANSI…):
+
+- `omarchy` sigue en vivo el tema que tengas puesto en Omarchy;
+- diez temas incluidos (tokyo-night, catppuccin, gruvbox, kanagawa, everforest,
+  nord, matte-black y tres claros), y los que tengas instalados en Omarchy;
+- los tuyos: un `<nombre>.toml` en `~/.config/refiner-desktop/themes/`;
+- `custom`, editable color a color desde los ajustes.
+
+La fuente se elige de una lista con las monoespaciadas instaladas; por defecto, la del sistema (`fc-match monospace`,
+Menlo, Cascadia).

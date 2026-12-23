@@ -2,7 +2,8 @@
 //! thread, and painted here cell by cell into an egui rect.
 //!
 //! Memory is bounded per terminal: the grid is the visible screen plus at most
-//! `SCROLLBACK` lines of history, grown only as output scrolls off the top.
+//! the configured lines of history (5,000 by default: a full line of 200
+//! columns is about 5 KB), grown only as output scrolls off the top.
 //! A terminal that is not on screen costs no painting at all: its thread keeps
 //! parsing output into the grid, and only wakes the UI once, to say "there is
 //! something new here".
@@ -30,10 +31,6 @@ use eframe::egui::{
 
 use crate::theme::Theme;
 
-/// Lines of history each terminal keeps. A full line of 200 columns is about
-/// 5 KB, so this caps one busy terminal at roughly 25 MB, and a quiet one
-/// uses only what it has printed.
-const SCROLLBACK: usize = 5_000;
 const PAD: f32 = 6.0;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -150,6 +147,8 @@ pub struct Terminal {
     pub id: u64,
     /// Shown on its tab until the program sets a title.
     pub name: String,
+    /// A title the user gave it, over whatever the program says.
+    pub custom_title: Option<String>,
     term: Arc<FairMutex<Term<Listener>>>,
     shared: Arc<Shared>,
     cols: usize,
@@ -185,6 +184,7 @@ impl Terminal {
         name: String,
         env: HashMap<String, String>,
         font: &TermFont,
+        scrollback: usize,
     ) -> Result<Self, String> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (cols, lines) = (80, 24);
@@ -218,7 +218,7 @@ impl Terminal {
         let master = pty.file().try_clone().map_err(|e| format!("no se pudo abrir el PTY: {e}"))?;
         #[cfg(unix)]
         let shell_pid = pty.child().id() as i32;
-        let config = Config { scrolling_history: SCROLLBACK, ..Default::default() };
+        let config = Config { scrolling_history: scrollback, ..Default::default() };
         let term = Term::new(config, &Size { cols, lines }, listener.clone());
         let term = Arc::new(FairMutex::new(term));
         let event_loop = EventLoop::new(term.clone(), listener, pty, false, false)
@@ -228,6 +228,7 @@ impl Terminal {
         Ok(Self {
             id,
             name,
+            custom_title: None,
             term,
             shared,
             cols,
@@ -258,6 +259,11 @@ impl Terminal {
             Some(t) if !t.split_once(':').is_some_and(|(who, _)| who.contains('@') && !who.contains(' ')) => t,
             _ => self.shell_name().unwrap_or_else(|| self.name.clone()),
         }
+    }
+
+    /// What its header says: the user's title, else what runs in it.
+    pub fn display_title(&self) -> String {
+        self.custom_title.clone().unwrap_or_else(|| self.title())
     }
 
     /// The full title the program set, for the tab's tooltip.
@@ -394,8 +400,8 @@ impl Terminal {
             ui.ctx().copy_text(text);
         }
 
-        self.snapshot(theme, focused);
-        self.paint(ui, rect, inner, font, theme, focused);
+        self.snapshot(&theme, focused);
+        self.paint(ui, rect, inner, font, &theme, focused);
         focused
     }
 

@@ -1,9 +1,9 @@
-//! Fonts: the system's monospace for the terminals and its UI font for the
-//! rest, read from disk once. Glyphs neither has (symbols, CJK, emoji) come
+//! Fonts: a monospace for the terminals (the one picked in the settings, or
+//! the system's) and the system's UI font for the rest, read from disk once. Glyphs neither has (symbols, CJK, emoji) come
 //! from eframe's system font fallback, loaded only when a glyph needs them.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 
@@ -34,7 +34,73 @@ fn first_file(candidates: &[(&str, u32)]) -> Option<Found> {
         .find(|f| f.path.is_file())
 }
 
-fn mono(bold: bool) -> Option<Found> {
+/// The settings' font: a family name, or the path to a font file.
+fn custom_face(custom: &str, bold: bool) -> Option<Found> {
+    let custom = custom.trim();
+    if custom.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(shellexpand_home(custom));
+    if path.is_file() {
+        return (!bold).then_some(Found { path, index: 0 });
+    }
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let query = fontdb::Query {
+        families: &[fontdb::Family::Name(custom)],
+        weight: if bold { fontdb::Weight::BOLD } else { fontdb::Weight::NORMAL },
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    };
+    let face = db.face(db.query(&query)?)?;
+    // Without a bold face the query hands back the regular one: let the
+    // regular face be drawn for bold rather than load it twice.
+    if bold && face.weight.0 < 600 {
+        return None;
+    }
+    match &face.source {
+        fontdb::Source::File(path) => Some(Found { path: path.clone(), index: face.index }),
+        _ => None,
+    }
+}
+
+/// The monospace families installed, for the settings to pick from. Read
+/// once, on a thread of its own, the first time the settings ask.
+pub fn families(ctx: &egui::Context) -> Option<&'static [String]> {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if let Some(l) = LIST.get() {
+        return Some(l);
+    }
+    let ctx = ctx.clone();
+    STARTED.call_once(move || {
+        std::thread::spawn(move || {
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            let mut names: Vec<String> = db
+                .faces()
+                .filter_map(|f| {
+                    let name = f.families.first()?.0.clone();
+                    // Nerd Fonts' non-"Mono" variants are not flagged monospaced,
+                    // but still are for a terminal.
+                    let lower = name.to_lowercase();
+                    let mono = f.monospaced || ["mono", "code", "consol", "courier", "menlo", "terminal"].iter().any(|w| lower.contains(w));
+                    mono.then_some(name)
+                })
+                .collect();
+            names.sort_by_key(|n| n.to_lowercase());
+            names.dedup();
+            let _ = LIST.set(names);
+            ctx.request_repaint();
+        });
+    });
+    None
+}
+
+fn mono(bold: bool, custom: &str) -> Option<Found> {
+    if !custom.trim().is_empty() {
+        return custom_face(custom, bold);
+    }
     if let Some(p) = std::env::var_os(if bold { "REFINER_FONT_BOLD" } else { "REFINER_FONT" }) {
         let path = PathBuf::from(p);
         if path.is_file() {
@@ -82,12 +148,21 @@ fn load(f: &Found) -> Option<FontData> {
     Some(data)
 }
 
-pub fn install(ctx: &egui::Context) {
+fn shellexpand_home(s: &str) -> String {
+    match (s.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => s.to_owned(),
+    }
+}
+
+/// Installs the fonts; `custom` is the settings' font (a family or a file),
+/// empty for the system's monospace.
+pub fn install(ctx: &egui::Context, custom: &str) {
     let mut defs = FontDefinitions::default();
     let default_mono = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
 
-    let regular = mono(false).and_then(|f| load(&f));
-    let bold_found = mono(true);
+    let regular = mono(false, custom).and_then(|f| load(&f));
+    let bold_found = mono(true, custom);
     // fc-match falls back to the regular file when there is no bold face.
     let bold = bold_found.and_then(|f| load(&f));
 

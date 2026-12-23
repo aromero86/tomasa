@@ -6,6 +6,9 @@ edition = "2024"
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "default_fonts", "system_fonts", "wayland", "x11"] }
 alacritty_terminal = "0.26"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
