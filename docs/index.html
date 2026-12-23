@@ -261,15 +261,13 @@ $ PORT=3007 bun run dev   <span class="c"># was 3007 free?</span>
   <div class="install" id="install">
     <div>
       <p class="kicker">Install</p>
-      <h2>Build it, point it at a repo.</h2>
-      <p class="sub">You need Rust 1.85+ and git. Runs on Linux (Wayland and X11) and macOS.</p>
-      <p class="fine">Windows builds, but its terminals don't outlive the window yet. The interface is in Spanish for now.</p>
+      <h2>One line. Then point it at a repo.</h2>
+      <p class="sub">Ready-made for Linux (x86_64, arm64) and macOS on Apple silicon. Anywhere else it builds itself with cargo. Run it again to update.</p>
+      <p class="fine">Lands in <code>~/.local/bin</code>, and in your app launcher on Linux. Windows builds with cargo, but its terminals don't outlive the window yet. The interface is in Spanish for now.</p>
     </div>
     <div class="term">
-<span class="p">$ </span>git clone https://github.com/aromero86/tomasa<br>
-<span class="p">$ </span>cd tomasa<br>
-<span class="p">$ </span>cargo build --release<br>
-<span class="p">$ </span>./target/release/tomasa ~/code/my-project<br>
+<span class="p">$ </span>curl -fsSL https://raw.githubusercontent.com/aromero86/tomasa/master/install.sh | sh<br>
+<span class="p">$ </span>tomasa ~/code/my-project<br>
 <span class="c"># add more repos from the sidebar's +</span>
     </div>
   </div>

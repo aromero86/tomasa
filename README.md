@@ -40,19 +40,37 @@ tomasa does the chores and keeps the terminals where they belong:
 
 ## Install
 
-You need Rust (1.85 or newer) and git.
+```bash
+curl -fsSL https://raw.githubusercontent.com/aromero86/tomasa/master/install.sh | sh
+```
+
+It installs `tomasa` into `~/.local/bin` and, on Linux, adds it to your app
+launcher. It downloads a ready-made build for Linux (x86_64, arm64) and macOS
+(Apple silicon); anywhere else it builds it with cargo, which needs
+[Rust](https://rustup.rs) and git. Run the same line again to update.
+
+Then open it on a repo:
 
 ```bash
-git clone https://github.com/aromero86/tomasa
-cd tomasa
-cargo build --release
-./target/release/tomasa ~/code/my-project
+tomasa ~/code/my-project
 ```
 
 Add more repos from the sidebar (`+`). tomasa remembers them.
 
-It runs on Linux (Wayland and X11) and macOS. Windows builds, but its terminals
-don't outlive the window yet.
+<details>
+<summary>Other ways</summary>
+
+- **From a clone:** `git clone https://github.com/aromero86/tomasa && cd tomasa && sh install.sh`
+  builds and installs that checkout.
+- **Just build it:** `cargo build --release`, then run `./target/release/tomasa`.
+- **Options:** `sh install.sh --source` builds instead of downloading;
+  `--uninstall` removes it (your settings stay); `TOMASA_BIN_DIR` picks another
+  folder; `TOMASA_VERSION=v0.1.0` a given release.
+
+</details>
+
+It runs on Linux (Wayland and X11) and macOS. Windows builds with cargo, but its
+terminals don't outlive the window yet.
 
 The interface is in Spanish for now.
 
