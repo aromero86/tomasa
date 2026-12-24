@@ -416,11 +416,17 @@ impl App {
         let regular = FontId::new(self.config.font_size, FontFamily::Monospace);
         let bold = FontId::new(self.config.font_size, FontFamily::Name(MONO_BOLD.into()));
         let ppp = ctx.pixels_per_point();
-        let (w, h) = ctx.fonts_mut(|f| (f.glyph_width(&regular, 'M'), f.row_height(&regular)));
+        // What a long run of text really advances per letter, as laid out.
+        let sample = "M".repeat(100);
+        let (advance, advance_bold, h) = ctx.fonts_mut(|f| {
+            let a = f.layout_no_wrap(sample.clone(), regular.clone(), Color32::WHITE).size().x / 100.0;
+            let b = f.layout_no_wrap(sample.clone(), bold.clone(), Color32::WHITE).size().x / 100.0;
+            (a, b, f.row_height(&regular))
+        });
         // Whole pixels: cells that land between pixels blur the text.
-        let w = (w * ppp).round() / ppp;
+        let w = (advance * ppp).round().max(1.0) / ppp;
         let h = (h * ppp).ceil() / ppp;
-        TermFont { regular, bold, cell: Vec2::new(w, h) }
+        TermFont { regular, bold, cell: Vec2::new(w, h), advance, advance_bold }
     }
 
     fn open_terminal(&mut self, ctx: &egui::Context, worktree: &Path, repo: &Path) {
@@ -569,6 +575,12 @@ impl App {
     /// Builds the theme and the fonts from the config.
     fn apply_config(&mut self, ctx: &egui::Context) {
         config::set_modifier(&self.config.modifier);
+        crate::term::set_cursor_style(&self.config.cursor);
+        for space in self.spaces.values() {
+            for t in &space.terms {
+                t.set_options(self.config.scrollback);
+            }
+        }
         let dir = config::themes_dir();
         let palette = theme::resolve(&self.config.theme, dir.as_deref(), &self.config.custom);
         Theme::set(Theme::from_palette(&palette));

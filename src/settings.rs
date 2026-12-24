@@ -266,7 +266,21 @@ pub fn panes(ui: &mut egui::Ui, cfg: &mut Config) {
     section(ui, "Terminal", None);
     row(ui, "Historial", |ui| {
         ui.add(egui::DragValue::new(&mut cfg.scrollback).range(100..=100_000).speed(100.0).suffix(" líneas"));
-        ui.label(RichText::new("por terminal, para las que abras a partir de ahora").size(12.0).color(theme.muted));
+        ui.label(RichText::new("por terminal").size(12.0).color(theme.muted));
+    });
+    row(ui, "Cursor", |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (id, label) in [("bar", "Barra"), ("block", "Bloque"), ("underline", "Subrayado")] {
+            let on = cfg.cursor == id;
+            let b = egui::Button::new(RichText::new(label).size(13.0).color(if on { theme.bg } else { theme.fg }))
+                .fill(if on { theme.accent } else { theme.panel })
+                .stroke(Stroke::new(1.0, if on { theme.accent } else { theme.border }))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(0.0, 28.0));
+            if ui.add(b).clicked() {
+                cfg.cursor = id.to_owned();
+            }
+        }
     });
 
     ui.add_space(12.0);

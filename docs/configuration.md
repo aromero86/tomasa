@@ -1,8 +1,11 @@
 # Settings and themes
 
 `Mod+,` (or "Ajustes" at the bottom of the sidebar) opens the settings: theme,
-font, gap between panes, scrollback, the Mod key, and every shortcut grouped by
-what it does. Click a shortcut and press the new combination; × removes it.
+font, gap between panes, scrollback, cursor shape (bar, block or underline),
+the Mod key, and every shortcut grouped by what it does. Click a shortcut and press the new combination; × removes it.
+
+Programs can still change the cursor while they run, as nvim does in insert
+mode; the setting is the shape they go back to.
 
 They're saved in `config.toml`:
 

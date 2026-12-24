@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use alacritty_terminal::event::{Event as TEvent, EventListener, WindowSize};
@@ -23,7 +23,7 @@ use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::{Color, CursorShape, Rgb};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, Rgb};
 use eframe::egui::{
     self, Align2, Color32, EventFilter, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense,
     Stroke, Vec2,
@@ -36,6 +36,29 @@ use crate::theme::Theme;
 const PAD: f32 = 6.0;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The cursor a terminal shows until its program asks for another (nvim's
+/// insert mode, say): 0 block, 1 bar, 2 underline.
+static CURSOR: AtomicU8 = AtomicU8::new(1);
+
+/// `block`, `bar` or `underline`, from the settings.
+pub fn set_cursor_style(name: &str) {
+    let n = match name {
+        "block" => 0,
+        "underline" => 2,
+        _ => 1,
+    };
+    CURSOR.store(n, Ordering::Relaxed);
+}
+
+fn term_config(scrollback: usize) -> Config {
+    let shape = match CURSOR.load(Ordering::Relaxed) {
+        0 => CursorShape::Block,
+        2 => CursorShape::Underline,
+        _ => CursorShape::Beam,
+    };
+    Config { scrolling_history: scrollback, default_cursor_style: CursorStyle { shape, blinking: false }, ..Default::default() }
+}
 
 /// A new pane id, shared by every kind of pane.
 pub fn next_id() -> u64 {
@@ -184,7 +207,13 @@ impl Dimensions for Size {
 pub struct TermFont {
     pub regular: FontId,
     pub bold: FontId,
+    /// Whole pixels, so the grid stays sharp.
     pub cell: Vec2,
+    /// What each font's glyphs advance on their own. Text is laid out with
+    /// the difference to the cell added between letters, so a run of text
+    /// stays on the grid however long it is.
+    pub advance: f32,
+    pub advance_bold: f32,
 }
 
 /// One cell as painted: colours already resolved, so the lock is held only
@@ -317,7 +346,7 @@ impl Terminal {
         };
         let shared = new_shared(ctx, size);
         let listener = Listener(shared.clone());
-        let config = Config { scrolling_history: scrollback, ..Default::default() };
+        let config = term_config(scrollback);
         let term = Arc::new(FairMutex::new(Term::new(config, &Size { cols, lines }, listener.clone())));
 
         if let Some(link) = link {
@@ -374,7 +403,7 @@ impl Terminal {
         *shared.foreground.lock().unwrap() = info.foreground.clone();
         let _ = shared.io.set(Io::Server(link.clone(), info.id));
         let listener = Listener(shared.clone());
-        let config = Config { scrolling_history: scrollback, ..Default::default() };
+        let config = term_config(scrollback);
         let term = Arc::new(FairMutex::new(Term::new(config, &Size { cols, lines }, listener)));
         let feed = Feed { term: term.clone(), parser: Default::default(), shared: shared.clone() };
         link.attach(info.id, Box::new(feed));
@@ -522,6 +551,12 @@ impl Terminal {
             self.shared.unseen.store(false, Ordering::Relaxed);
             self.shared.bell.store(false, Ordering::Relaxed);
         }
+    }
+
+    /// History and cursor from the settings, for a terminal already open.
+    pub fn set_options(&self, scrollback: usize) {
+        self.term.lock().set_options(term_config(scrollback));
+        self.shared.ctx.request_repaint();
     }
 
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
@@ -891,7 +926,15 @@ impl Terminal {
                         self.paint_one(&painter, row, start, x, y, fid, cell);
                         col += 1;
                     } else if !run.trim_end().is_empty() {
-                        painter.text(Pos2::new(x, y), Align2::LEFT_TOP, run.trim_end(), fid.clone(), cell.fg);
+                        let advance = if bold { font.advance_bold } else { font.advance };
+                        let format = egui::TextFormat {
+                            font_id: fid.clone(),
+                            color: cell.fg,
+                            extra_letter_spacing: cw - advance,
+                            ..Default::default()
+                        };
+                        let job = egui::text::LayoutJob::single_section(run.trim_end().to_owned(), format);
+                        painter.galley(Pos2::new(x, y), painter.layout_job(job), cell.fg);
                     }
                 } else {
                     self.paint_one(&painter, row, col, x, y, fid, cell);
@@ -920,14 +963,17 @@ impl Terminal {
                 Vec2::new(cw, ch),
             );
             let stroke = Stroke::new(1.0, theme.cursor);
+            // Two physical pixels: a hairline on a big screen, still seen on a small one.
+            let ppp = ui.ctx().pixels_per_point();
+            let thick = (2.0_f32.max(1.5 * ppp).round()) / ppp;
             match shape {
                 CursorShape::Hidden => {}
                 CursorShape::Block if focused => {}
                 CursorShape::Beam => {
-                    painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(2.0, ch)), 0.0, theme.cursor);
+                    painter.rect_filled(Rect::from_min_size(r.min, Vec2::new(thick, ch)), 0.0, theme.cursor);
                 }
                 CursorShape::Underline => {
-                    let bar = Rect::from_min_size(Pos2::new(r.left(), r.bottom() - 2.0), Vec2::new(cw, 2.0));
+                    let bar = Rect::from_min_size(Pos2::new(r.left(), r.bottom() - thick), Vec2::new(cw, thick));
                     painter.rect_filled(bar, 0.0, theme.cursor);
                 }
                 _ => {

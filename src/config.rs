@@ -20,6 +20,9 @@ pub struct Config {
     pub font: String,
     /// Lines of history each terminal keeps.
     pub scrollback: usize,
+    /// The cursor, until a program asks for another: `bar`, `block` or
+    /// `underline`.
+    pub cursor: String,
     /// Pixels between panes, and around them.
     pub gap: f32,
     /// The rail narrowed to a strip of icons.
@@ -43,6 +46,7 @@ impl Default for Config {
             font_size: 14.0,
             font: String::new(),
             scrollback: 5_000,
+            cursor: "bar".into(),
             gap: 5.0,
             sidebar_compact: false,
             modifier: if cfg!(target_os = "macos") { "super" } else { "ctrl+shift" }.into(),
@@ -127,6 +131,9 @@ impl Config {
         self.font_size = fix(self.font_size, 8.0, 32.0, 14.0);
         self.gap = fix(self.gap, 0.0, 24.0, 5.0);
         self.scrollback = self.scrollback.clamp(100, 100_000);
+        if !matches!(self.cursor.as_str(), "bar" | "block" | "underline") {
+            self.cursor = "bar".into();
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
